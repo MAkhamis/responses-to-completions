@@ -8,6 +8,7 @@ import {
   retryDelayMs,
   sleep,
 } from "../util/http.js";
+import { withoutPrivateCallId } from "../util/items.js";
 import type { ConversationItem, Store } from "./store.js";
 
 export interface OpenAIConversationStoreOptions {
@@ -191,10 +192,15 @@ type AttemptOutcome<T> =
  *   upstream, so `previous_response_id` cannot resolve. Drive continuity with
  *   `conversation`, which this store persists either way.
  *
- * One consequence of the no-op `saveResponse`: a response served by OpenAI
- * carries no record of the SDK-side conversation it belonged to, so chaining
- * by `previous_response_id` replays that turn's output rather than the whole
- * conversation. Pass `conversation` when the full transcript matters.
+ * On `endpoint: "responses"` OpenAI also serves the conversation: the client
+ * names it on the request and OpenAI loads the items and appends the turn, so
+ * neither `listItems` nor `appendItems` runs here. That is the only way the
+ * model sees the MCP calls of earlier turns — OpenAI leaves an `mcp_call` item
+ * replayed as `input` out of the model's context.
+ *
+ * Chaining by `previous_response_id` follows the conversation the response was
+ * made in. A response made without one is continued from its own output alone,
+ * so pass `conversation` when the full transcript matters.
  */
 export class OpenAIConversationStore implements Store {
   readonly name = "openai-conversations";
@@ -571,7 +577,7 @@ function stripServerFields(item: ConversationItem): ConversationItem {
     return withoutError as ConversationItem;
   }
 
-  return rest as ConversationItem;
+  return withoutPrivateCallId(rest as ConversationItem);
 }
 
 function getItemId(it: ConversationItem): string | undefined {

@@ -49,6 +49,7 @@ import {
   genMcpListId,
   now,
 } from "./util/ids.js";
+import { withoutPrivateCallId } from "./util/items.js";
 import type { ConversationItem } from "./store/store.js";
 
 export interface AgentLoopDeps {
@@ -423,9 +424,10 @@ export class AgentLoop {
    * Non-streaming pass-through for adapters whose `mode === "responses"`.
    * Forwards the full request to the upstream `/responses` endpoint with the
    * locally-resolved history rolled into the `input` field, then returns the
-   * upstream output as agent-result items + usage. Conversation and
-   * previous_response_id are managed by the SDK's own store, so they're
-   * stripped before forwarding.
+   * upstream output as agent-result items + usage. The request's own
+   * `conversation` and `previous_response_id` name state in the SDK's store,
+   * so they're stripped before forwarding; a conversation the provider holds
+   * is named by {@link AgentRunContext.upstreamConversationId} instead.
    */
   private async runViaResponses(
     ctx: AgentRunContext,
@@ -654,6 +656,7 @@ export class AgentLoop {
       const item: McpCallItem = {
         type: "mcp_call",
         id: genMcpCallId(),
+        call_id: fc.call_id,
         server_label: server.def.server_label,
         name: fc.name,
         arguments: fc.arguments,
@@ -669,6 +672,7 @@ export class AgentLoop {
         item: {
           type: "mcp_call",
           id: genMcpCallId(),
+          call_id: fc.call_id,
           server_label: server.def.server_label,
           name: fc.name,
           arguments: fc.arguments,
@@ -686,6 +690,13 @@ export class AgentLoop {
 export interface AgentRunContext {
   request: CreateResponseRequest;
   history: ConversationItem[];
+  /**
+   * The conversation to continue on the provider's side, when the provider
+   * that serves the turn also holds it: a native `/responses` endpoint then
+   * loads the earlier items itself and appends this turn's. Goes with an empty
+   * `history`, and is meaningless to a `mode: "completions"` backend.
+   */
+  upstreamConversationId?: string | null;
   signal?: AbortSignal;
   /**
    * Called as soon as a native `/responses` backend reveals the id it issued
@@ -1022,6 +1033,9 @@ function buildResponsesPassthrough(
     ...rest,
     input: inputItems,
     stream,
+    ...(ctx.upstreamConversationId
+      ? { conversation: ctx.upstreamConversationId }
+      : {}),
     ...(store !== undefined ? { store } : {}),
   };
 }
@@ -1033,7 +1047,7 @@ function combineHistoryAndInput(
   const out: InputItem[] = [];
   for (const item of history) {
     const replayable = dropCarrierlessParts(item);
-    if (replayable) out.push(replayable as InputItem);
+    if (replayable) out.push(withoutPrivateCallId(replayable) as InputItem);
   }
   if (input !== undefined) {
     if (typeof input === "string") {

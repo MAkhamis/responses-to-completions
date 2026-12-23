@@ -131,6 +131,12 @@ export interface McpListToolsItem {
 export interface McpCallItem {
   type: "mcp_call";
   id: string;
+  /**
+   * The chat-completions tool call this execution answered, kept so a replay
+   * can name it again. SDK-private: absent on items OpenAI produced, and never
+   * sent to it.
+   */
+  call_id?: string;
   server_label: string;
   name: string;
   /** JSON-encoded arguments string. */

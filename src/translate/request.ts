@@ -13,6 +13,7 @@ import type {
   FunctionCallOutputItem,
   InputItem,
   InputMessageItem,
+  McpCallItem,
   OutputItem,
   ReasoningItem,
   ResponseTextFormat,
@@ -32,9 +33,8 @@ import type { ConversationItem } from "../store/store.js";
  *   input message (user/system/dev/assistant) → same role + content
  *   function_call (from assistant)            → assistant message with tool_calls
  *   function_call_output (from user)          → tool message (role="tool")
- *   mcp_call (already-executed server-side)   → (omitted — model already saw the
- *                                                tool result as part of the same
- *                                                response; not re-played)
+ *   mcp_call (already-executed server-side)   → assistant message with tool_calls
+ *                                                + tool message with the result
  *   mcp_list_tools                            → (omitted — the tools array itself
  *                                                carries the definitions)
  *   reasoning                                 → (omitted — backend models don't
@@ -43,6 +43,10 @@ import type { ConversationItem } from "../store/store.js";
  *
  * Consecutive assistant tool_calls are merged into a single assistant message
  * so the chat-completions backend sees the shape it expects.
+ *
+ * An mcp_call belongs in the history as much as a function_call does. A turn
+ * that can't see which tools the earlier ones called has only their closing
+ * text to go by, and imitates that text instead of calling the tool.
  */
 export function itemsToMessages(
   history: ConversationItem[],
@@ -141,34 +145,20 @@ function pushItem(
 
   if (t === "function_call") {
     const fc = item as FunctionCallItem;
-    // Coalesce into the trailing assistant message if it exists.
-    const tail = msgs[msgs.length - 1];
-    const toolCall: ChatToolCall = {
-      id: fc.call_id,
-      type: "function",
-      function: { name: fc.name, arguments: fc.arguments ?? "" },
-    };
-    if (tail && tail.role === "assistant") {
-      tail.tool_calls = [...(tail.tool_calls ?? []), toolCall];
-      if (tail.content === undefined) tail.content = null;
-      if (pendingEncrypted) {
-        (tail as { reasoning_details?: ReasoningDetail[] }).reasoning_details =
-          pendingEncrypted;
-      }
-      return null;
-    } else {
-      const msg: ChatMessage = {
-        role: "assistant",
-        content: null,
-        tool_calls: [toolCall],
-      };
-      if (pendingEncrypted) {
-        (msg as { reasoning_details?: ReasoningDetail[] }).reasoning_details =
-          pendingEncrypted;
-      }
-      msgs.push(msg);
-      return null;
-    }
+    pushToolCall(msgs, fc.call_id, fc, pendingEncrypted);
+    return null;
+  }
+
+  if (t === "mcp_call") {
+    const call = item as McpCallItem;
+    const callId = replayedCallId(call) ?? `call_${msgs.length}`;
+    pushToolCall(msgs, callId, call, pendingEncrypted);
+    msgs.push({
+      role: "tool",
+      tool_call_id: callId,
+      content: call.output ?? errorText(call.error),
+    });
+    return null;
   }
 
   if (t === "function_call_output") {
@@ -182,6 +172,50 @@ function pushItem(
   }
 
   return pendingEncrypted;
+}
+
+/** Adds a tool call to the trailing assistant message, or opens one for it. */
+function pushToolCall(
+  msgs: ChatMessage[],
+  id: string,
+  call: Pick<FunctionCallItem, "name" | "arguments">,
+  pendingEncrypted: ReasoningDetail[] | null,
+): void {
+  const toolCall: ChatToolCall = {
+    id,
+    type: "function",
+    function: { name: call.name, arguments: call.arguments ?? "" },
+  };
+  let tail = msgs[msgs.length - 1];
+  if (tail?.role !== "assistant") {
+    tail = { role: "assistant", content: null };
+    msgs.push(tail);
+  }
+  tail.tool_calls = [...(tail.tool_calls ?? []), toolCall];
+  if (tail.content === undefined) tail.content = null;
+  if (pendingEncrypted) {
+    (tail as { reasoning_details?: ReasoningDetail[] }).reasoning_details =
+      pendingEncrypted;
+  }
+}
+
+/** The longest tool-call id OpenAI's chat completions accept. */
+const MAX_TOOL_CALL_ID_LENGTH = 40;
+
+/**
+ * The id a replayed `mcp_call` goes out under: the tool call it answered, or
+ * — for an item that never had one — its own id, cut to a length every
+ * backend takes. Only the item itself decides it, so the replayed prefix is
+ * the same on every turn and stays cacheable.
+ */
+function replayedCallId(call: McpCallItem): string | undefined {
+  return call.call_id ?? call.id?.slice(-MAX_TOOL_CALL_ID_LENGTH);
+}
+
+/** Text for the model. OpenAI reports an error object where this SDK writes a string. */
+function errorText(error: unknown): string {
+  if (error === null || error === undefined) return "";
+  return typeof error === "string" ? error : JSON.stringify(error);
 }
 
 /**

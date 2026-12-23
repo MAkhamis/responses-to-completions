@@ -602,17 +602,35 @@ new ResponsesClient({
 - `endpoint: "responses"` — OpenAI serves the turn and issues its id, which
   the client adopts as `response.id` instead of a locally generated one.
   `previous_response_id`, `responses.get` and `responses.del` all resolve
-  against OpenAI afterwards.
+  against OpenAI afterwards. OpenAI serves the conversation too — see below.
 - `endpoint: "completions"` (the default) — the response is synthesized here
   from a chat-completions turn and OpenAI has no copy, so
   `previous_response_id` cannot resolve. Continue with `conversation`, which
   this store persists either way.
 
-A response OpenAI served carries no record of the SDK-side conversation it
-belonged to, so chaining it by `previous_response_id` replays that turn's
-output rather than the whole conversation. Pass `conversation` when the full
-transcript matters. The `"local"` and `"S3"` stores persist responses
-themselves and have neither restriction.
+`previous_response_id` continues the conversation the response was made in. A
+response made without one is continued from its own output alone, so pass
+`conversation` when the full transcript matters. The `"local"` and `"S3"`
+stores persist responses themselves and have neither restriction.
+
+#### Conversations on `endpoint: "responses"`
+
+The provider that serves the turn also holds the conversation, so the client
+sends `conversation` with the new input and OpenAI does the rest: it loads the
+earlier items and appends the turn. The transcript is neither read nor written
+by the client.
+
+This is what lets the model see the MCP calls of earlier turns. OpenAI leaves
+an `mcp_call` item out of the model's context when it is replayed as `input`,
+so a model given a replayed transcript only sees what it *said* it did, and
+may say it again without calling the tool.
+
+The client replays the transcript and appends the turn itself in two cases:
+
+- The turn has `store: false`. OpenAI would extend the conversation, which is
+  what the flag rules out.
+- `store_config` carries its own `baseUrl`, `headers` or a different `apiKey`.
+  The account that answers may not be able to read the conversation.
 
 #### Transient failures
 
@@ -752,7 +770,9 @@ Full surface:
 Items are stored canonically as typed Responses-API items (`message`,
 `function_call`, `function_call_output`, `mcp_list_tools`, `mcp_call`,
 `mcp_approval_request`, `reasoning`) and rehydrated into a chat-completions
-`messages[]` view before each upstream call.
+`messages[]` view before each upstream call. An `mcp_call` becomes the tool
+call the model made plus the result it got, so a later turn knows what the
+earlier ones ran.
 
 Who assigns the id differs by store. `"local"` and `"S3"` own their keyspace,
 so any id you pass is valid and a `conversation` the store hasn't seen is
@@ -772,7 +792,7 @@ await client.responses.create({ model, conversation: conv.id, input });
 ```
 
 Everything after that — `items.list`, `items.append`, `update`, `del`, and
-transcript replay on each turn — behaves identically across all three.
+continuing the transcript on each turn — behaves identically across all three.
 
 You can also continue by `previous_response_id`, same as OpenAI. That needs a
 store the response can be read back from: `"local"` and `"S3"` persist

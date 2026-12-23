@@ -222,6 +222,36 @@ export class ResponsesClient<HasStore extends boolean = boolean> {
   }
 
   /**
+   * Whether the provider that serves the turns also holds the conversations:
+   * OpenAI's own `/responses`, next to a store in the same OpenAI account. It
+   * then loads the earlier items and appends each turn itself, which is what
+   * puts the MCP calls of earlier turns back in front of the model.
+   *
+   * An overridden factory may reach something else entirely, and another key,
+   * base URL or set of headers may name another account — which could not read
+   * the conversation — so any of those keeps the client doing it.
+   */
+  private get conversationsHeldUpstream(): boolean {
+    const { backendSpec, storeSpec } = this;
+    if (backendSpec?.source !== "openAI" || storeSpec?.client !== "openAI") {
+      return false;
+    }
+    if (
+      this.createBackend !== ResponsesClient.prototype.createBackend ||
+      this.createStore !== ResponsesClient.prototype.createStore
+    ) {
+      return false;
+    }
+    const own = (storeSpec.config ?? {}) as OpenAIStoreClientConfig;
+    return (
+      backendSpec.config.endpoint === "responses" &&
+      (own.apiKey ?? backendSpec.config.apiKey) === backendSpec.config.apiKey &&
+      !own.baseUrl &&
+      !own.headers
+    );
+  }
+
+  /**
    * The adapter that fits a source — `openAI` → `OpenAICompatAdapter` with
    * `max_completion_tokens`, `openRouter` → `OpenRouterAdapter` (provider
    * routing, usage accounting), `ollama` → its OpenAI-compatible route, or
@@ -545,11 +575,16 @@ export class ResponsesClient<HasStore extends boolean = boolean> {
     resolveMaxIterations(req, this.maxIterations);
 
     const store = this.store;
+    // `store: false` reads a conversation without extending it, which a
+    // provider that appends the turn itself cannot be asked to do.
+    const heldUpstream = this.conversationsHeldUpstream && req.store !== false;
     const { history, conversationId, inputItems } = await resolveHistory({
       request: req,
       store,
       signal: req.signal,
+      heldUpstream,
     });
+    const upstreamConversationId = heldUpstream ? conversationId : null;
 
     const responseId = genResponseId();
     const initialResp = buildInitialResponse(responseId, req, conversationId);
@@ -562,6 +597,7 @@ export class ResponsesClient<HasStore extends boolean = boolean> {
         history,
         inputItems,
         conversationId,
+        upstreamConversationId,
         initialResponse: initialResp,
         signal: req.signal,
         persist: req.store !== false,
@@ -573,6 +609,7 @@ export class ResponsesClient<HasStore extends boolean = boolean> {
       result = await agent.run({
         request: req,
         history,
+        upstreamConversationId,
         signal: req.signal,
       });
     } catch (err) {
@@ -608,7 +645,7 @@ export class ResponsesClient<HasStore extends boolean = boolean> {
     if (req.store !== false && store) {
       await persistTurn({
         store,
-        conversationId,
+        conversationId: upstreamConversationId ? null : conversationId,
         inputItems,
         outputItems: result.items,
         response: finalResp,
@@ -673,6 +710,7 @@ interface StreamResponseDeps {
   history: ConversationItem[];
   inputItems: ConversationItem[];
   conversationId: string | null;
+  upstreamConversationId: string | null;
   initialResponse: ResponseObject;
   signal?: AbortSignal;
   persist: boolean;
@@ -776,6 +814,7 @@ export class StreamResponse implements AsyncIterable<StreamEvent> {
       history,
       inputItems,
       conversationId,
+      upstreamConversationId,
       initialResponse,
       signal,
       persist,
@@ -822,6 +861,7 @@ export class StreamResponse implements AsyncIterable<StreamEvent> {
       const gen = agent.stream({
         request,
         history,
+        upstreamConversationId,
         signal,
         onUpstreamResponseId: (id) => {
           if (!announced && adoptUpstreamId) responseId = id;
@@ -868,7 +908,7 @@ export class StreamResponse implements AsyncIterable<StreamEvent> {
       if (persist && store) {
         await persistTurn({
           store,
-          conversationId,
+          conversationId: upstreamConversationId ? null : conversationId,
           inputItems,
           outputItems: items,
           response: finalResp,
@@ -927,7 +967,9 @@ export class StorePersistenceError extends Error {
 }
 
 /**
- * Writes a produced turn to the store.
+ * Writes a produced turn to the store. `conversationId` is the conversation
+ * to append it to — null when there is none, or when the provider has already
+ * appended the turn to its own.
  *
  * Takes no `AbortSignal` by design: the turn has already been produced and
  * billed by the time this runs, and cancelling midway commits the conversation
