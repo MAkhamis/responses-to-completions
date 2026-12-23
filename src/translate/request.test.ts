@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { itemsToMessages } from "./request.js";
-import type { InputItem } from "../types/responses.js";
+import type { InputItem, McpCallItem } from "../types/responses.js";
 
 describe("itemsToMessages content translation", () => {
   it("flattens text-only content parts to a plain string", () => {
@@ -249,5 +249,140 @@ describe("itemsToMessages encrypted reasoning replay", () => {
     );
     const assistant = msgs.find((m) => m.role === "assistant");
     expect(assistant).not.toHaveProperty("reasoning_details");
+  });
+});
+
+describe("itemsToMessages MCP call replay", () => {
+  const user = (text: string) => ({
+    type: "message" as const,
+    role: "user" as const,
+    content: text,
+  });
+  const assistant = (text: string) => ({
+    type: "message" as const,
+    id: "msg_1",
+    role: "assistant" as const,
+    status: "completed" as const,
+    content: [{ type: "output_text" as const, text, annotations: [] }],
+  });
+  const mcpCall = (over: Partial<McpCallItem> = {}): McpCallItem => ({
+    type: "mcp_call",
+    id: "mcp_1",
+    call_id: "call_1",
+    server_label: "docs",
+    name: "lookup",
+    arguments: '{"q":"tea"}',
+    output: "3 variants",
+    error: null,
+    approval_request_id: null,
+    ...over,
+  });
+  const toolCall = (id: string) => ({
+    id,
+    type: "function",
+    function: { name: "lookup", arguments: '{"q":"tea"}' },
+  });
+
+  it("replays the tool calls of earlier turns with their results", () => {
+    const msgs = itemsToMessages(
+      [
+        user("which teas?"),
+        mcpCall(),
+        mcpCall({ id: "mcp_2", call_id: "call_2", output: "in stock" }),
+        assistant("Three."),
+      ],
+      "and coffee?",
+      undefined,
+    );
+
+    expect(msgs).toEqual([
+      { role: "user", content: "which teas?" },
+      { role: "assistant", content: null, tool_calls: [toolCall("call_1")] },
+      { role: "tool", tool_call_id: "call_1", content: "3 variants" },
+      { role: "assistant", content: null, tool_calls: [toolCall("call_2")] },
+      { role: "tool", tool_call_id: "call_2", content: "in stock" },
+      { role: "assistant", content: "Three." },
+      { role: "user", content: "and coffee?" },
+    ]);
+  });
+
+  it("keeps the text said before the call on the same assistant message", () => {
+    const msgs = itemsToMessages(
+      [user("which teas?"), assistant("Let me look."), mcpCall()],
+      undefined,
+      undefined,
+    );
+
+    expect(msgs[1]).toEqual({
+      role: "assistant",
+      content: "Let me look.",
+      tool_calls: [toolCall("call_1")],
+    });
+    expect(msgs[2]).toMatchObject({ role: "tool", tool_call_id: "call_1" });
+  });
+
+  it("reports a failed call with its error, whatever shape it was stored in", () => {
+    const [, , asText] = itemsToMessages(
+      [user("q"), mcpCall({ output: null, error: "timed out" })],
+      undefined,
+      undefined,
+    );
+    // The shape OpenAI stores on its own `mcp_call` items.
+    const providerError = { type: "mcp_tool_execution_error", content: [] };
+    const [, , asObject] = itemsToMessages(
+      [
+        user("q"),
+        mcpCall({ output: null, error: providerError as unknown as string }),
+      ],
+      undefined,
+      undefined,
+    );
+
+    expect(asText.content).toBe("timed out");
+    expect(asObject.content).toBe(JSON.stringify(providerError));
+  });
+
+  it("derives an id a chat backend accepts when the item has no call id", () => {
+    // OpenAI issues longer item ids than the 40 characters it takes back as a
+    // tool-call id.
+    const id = `mcp_${"0123456789".repeat(5)}`;
+    const msgs = itemsToMessages(
+      [user("q"), mcpCall({ id, call_id: undefined })],
+      undefined,
+      undefined,
+    );
+
+    const call = msgs[1] as { tool_calls: Array<{ id: string }> };
+    const result = msgs[2] as { tool_call_id: string };
+    expect(call.tool_calls[0].id).toHaveLength(40);
+    expect(result.tool_call_id).toBe(call.tool_calls[0].id);
+  });
+
+  it("gives the call the reasoning that led to it", () => {
+    const encrypted = JSON.stringify([
+      { type: "reasoning.encrypted", data: "opaque-blob", id: "call_1" },
+    ]);
+    const msgs = itemsToMessages(
+      [
+        user("q"),
+        {
+          type: "reasoning",
+          id: "rs_1",
+          encrypted_content: encrypted,
+          model: "m",
+        },
+        mcpCall(),
+        assistant("Three."),
+      ],
+      undefined,
+      undefined,
+      "m",
+    );
+
+    expect(msgs[1]).toMatchObject({
+      tool_calls: [{ id: "call_1" }],
+      reasoning_details: JSON.parse(encrypted),
+    });
+    expect(msgs[3]).not.toHaveProperty("reasoning_details");
   });
 });

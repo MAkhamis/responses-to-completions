@@ -353,6 +353,28 @@ describe("responses pass-through request building", () => {
     expect(JSON.stringify(input)).not.toContain('"image_url":null');
   });
 
+  it("replays an mcp_call without the call id this SDK keeps on it", async () => {
+    const call = {
+      type: "mcp_call" as const,
+      id: "mcp_1",
+      server_label: "docs",
+      name: "lookup",
+      arguments: "{}",
+      output: "found",
+      error: null,
+      approval_request_id: null,
+    };
+    const captured: CreateResponseRequest[] = [];
+    const agent = new AgentLoop({ backend: passthroughBackend(captured) });
+
+    await agent.run({
+      request: { model: "test-model", input: "thanks" },
+      history: [{ ...call, call_id: "call_1" }],
+    });
+
+    expect((captured[0].input as InputItem[])[0]).toEqual(call);
+  });
+
   it("forwards a carrier-less part in fresh input untouched, so the provider's own error surfaces", async () => {
     const captured: CreateResponseRequest[] = [];
     const agent = new AgentLoop({ backend: passthroughBackend(captured) });
@@ -728,5 +750,47 @@ describe("maxIterations", () => {
     expect(mcpCallsDone).toEqual(["lookup", "lookup"]);
     expect(result.status).toBe("incomplete");
     expect(result.incompleteDetails).toEqual({ reason: "max_tool_calls" });
+  });
+});
+
+describe("tool calls across turns", () => {
+  beforeEach(() => {
+    mcpState.calls.length = 0;
+  });
+
+  it("shows the model the tool calls of the turn before", async () => {
+    const captured: ChatCompletionRequest[] = [];
+    const agent = new AgentLoop({
+      backend: {
+        name: "looks-up-once",
+        mode: "completions",
+        complete: async (req) => {
+          captured.push(req);
+          return captured.length === 1
+            ? toolCallCompletion(1)
+            : completion("done");
+        },
+      },
+    });
+    const first = await agent.run({
+      request: { model: "test-model", input: "look it up", tools: [mcpTool] },
+      history: [],
+    });
+
+    await agent.run({
+      request: { model: "test-model", input: "and again", tools: [mcpTool] },
+      history: [
+        { type: "message", role: "user", content: "look it up" },
+        ...first.items,
+      ],
+    });
+
+    // The second turn opens with exactly what the first one ended on.
+    expect(captured).toHaveLength(3);
+    expect(captured[2].messages).toEqual([
+      ...captured[1].messages,
+      { role: "assistant", content: "done" },
+      { role: "user", content: "and again" },
+    ]);
   });
 });

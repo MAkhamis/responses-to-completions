@@ -202,11 +202,24 @@ describe("OpenAIConversationStore", () => {
         tools: [],
         error: "connect ECONNREFUSED",
       } as unknown as ConversationItem,
+      {
+        type: "mcp_call",
+        id: "mcp_1",
+        call_id: "call_1",
+        server_label: "docs",
+        name: "search",
+        arguments: "{}",
+        output: "found",
+        error: null,
+        approval_request_id: null,
+      },
     ]);
 
     expect(calls[0].body.items[0].encrypted_content).toBe("blob");
     expect(calls[0].body.items[0]).not.toHaveProperty("model");
     expect(calls[0].body.items[1]).not.toHaveProperty("error");
+    expect(calls[0].body.items[2]).not.toHaveProperty("call_id");
+    expect(calls[0].body.items[2].output).toBe("found");
   });
 
   it("clamps limit and pageSize to OpenAI's 1-100 bound", async () => {

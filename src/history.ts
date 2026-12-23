@@ -20,6 +20,9 @@ export interface ResolvedHistory {
  *   response's outputs as ephemeral history with no persistence.
  * - Otherwise ⇒ empty history.
  *
+ * With `heldUpstream`, the provider that serves the turn reads the
+ * conversation itself: it is named but not loaded, and `history` stays empty.
+ *
  * `inputItems` is the normalized form of the new turn's `input` field, suitable
  * for appending to the conversation alongside the agent's produced items.
  *
@@ -30,8 +33,9 @@ export async function resolveHistory(args: {
   request: CreateResponseRequest;
   store: Store | undefined;
   signal?: AbortSignal;
+  heldUpstream?: boolean;
 }): Promise<ResolvedHistory> {
-  const { request, store, signal } = args;
+  const { request, store, signal, heldUpstream } = args;
   const inputItems = normalizeInputItems(request.input);
 
   if (request.conversation) {
@@ -44,6 +48,9 @@ export async function resolveHistory(args: {
       typeof request.conversation === "string"
         ? request.conversation
         : request.conversation.id;
+    if (heldUpstream) {
+      return { history: [], conversationId: convId, inputItems };
+    }
     const existing = await store.getConversation(convId, signal);
     if (!existing) {
       // Auto-create only works where the caller owns the keyspace. On a
@@ -76,6 +83,9 @@ export async function resolveHistory(args: {
       );
     }
     if (prev.conversation?.id) {
+      if (heldUpstream) {
+        return { history: [], conversationId: prev.conversation.id, inputItems };
+      }
       const { items } = await store.listItems(
         prev.conversation.id,
         undefined,

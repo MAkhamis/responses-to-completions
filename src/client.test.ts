@@ -1342,6 +1342,206 @@ describe("native /responses turns keep the provider's id", () => {
   });
 });
 
+describe("conversations OpenAI serves itself", () => {
+  const conversationId = "conv_1";
+
+  /**
+   * OpenAI's side of a conversation: `POST /responses` answers, and the
+   * Conversations API lists one earlier turn that ran an MCP tool.
+   */
+  const openAIFetch = (
+    calls: any[],
+    opts: { responseConversation?: string } = {},
+  ) => {
+    const message = {
+      type: "message",
+      id: "msg_new",
+      role: "assistant",
+      status: "completed",
+      content: [{ type: "output_text", text: "ok", annotations: [] }],
+    };
+    const response = {
+      id: "resp_up",
+      object: "response",
+      created_at: 1,
+      status: "completed",
+      model: "m",
+      output: [message],
+      conversation: opts.responseConversation
+        ? { id: opts.responseConversation }
+        : null,
+      usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+    };
+    return (async (url: any, init: any) => {
+      const u = String(url);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(init.body) : undefined;
+      calls.push({ path: u.split("/v1")[1].split("?")[0], method, body });
+      const json = (payload: unknown) =>
+        new Response(JSON.stringify(payload), { status: 200 });
+
+      if (method === "POST" && u.endsWith("/responses")) {
+        if (!body.stream) return json(response);
+        const sse = [
+          { type: "response.created", sequence_number: 0, response },
+          {
+            type: "response.output_item.done",
+            sequence_number: 1,
+            output_index: 0,
+            item: message,
+          },
+          { type: "response.completed", sequence_number: 2, response },
+        ]
+          .map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`)
+          .join("");
+        return new Response(sse, { status: 200 });
+      }
+      if (u.includes("/responses/")) return json(response);
+      if (method === "GET" && u.includes("/items")) {
+        return json({
+          data: [
+            {
+              type: "message",
+              id: "msg_1",
+              role: "user",
+              content: [{ type: "input_text", text: "start the visit" }],
+            },
+            {
+              type: "mcp_call",
+              id: "mcp_1",
+              server_label: "docs",
+              name: "run",
+              arguments: "{}",
+              output: "card shown",
+              error: null,
+              approval_request_id: null,
+            },
+          ],
+          has_more: false,
+        });
+      }
+      return json({
+        id: conversationId,
+        object: "conversation",
+        created_at: 1,
+        metadata: null,
+      });
+    }) as unknown as typeof fetch;
+  };
+
+  const nativeClient = (
+    calls: any[],
+    opts: { responseConversation?: string } = {},
+    store_config?: { apiKey?: string; baseUrl?: string },
+  ) =>
+    new ResponsesClient({
+      source: "openAI",
+      config: {
+        apiKey: "sk-a",
+        endpoint: "responses",
+        fetch: openAIFetch(calls, opts),
+      },
+      store: true,
+      store_client: "openAI",
+      ...(store_config ? { store_config } : {}),
+    });
+
+  // Replayed as `input`, an `mcp_call` item is not shown to the model, so a
+  // turn could not see which tools the earlier ones had called. Only OpenAI
+  // can put them back in context, and only from its own conversation.
+  it.each([false, true])(
+    "hands the conversation over instead of replaying it (stream: %s)",
+    async (stream) => {
+      const calls: any[] = [];
+      const client = nativeClient(calls);
+
+      const result = await client.responses.create({
+        model: "m",
+        input: "and the next one",
+        conversation: conversationId,
+        stream,
+      });
+      const resp =
+        "finalResponse" in result ? await result.finalResponse() : result;
+
+      expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+        "POST /responses",
+      ]);
+      expect(calls[0].body.conversation).toBe(conversationId);
+      expect(calls[0].body.input).toEqual([
+        { type: "message", role: "user", content: "and the next one" },
+      ]);
+      expect(resp.conversation).toEqual({ id: conversationId });
+      expect(resp.output_text).toBe("ok");
+    },
+  );
+
+  it("continues the conversation a previous response belongs to", async () => {
+    const calls: any[] = [];
+    const client = nativeClient(calls, {
+      responseConversation: conversationId,
+    });
+
+    const resp = await client.responses.create({
+      model: "m",
+      input: "and the next one",
+      previous_response_id: "resp_0",
+      stream: false,
+    });
+
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+      "GET /responses/resp_0",
+      "POST /responses",
+    ]);
+    expect(calls[1].body.conversation).toBe(conversationId);
+    expect(calls[1].body).not.toHaveProperty("previous_response_id");
+    expect(calls[1].body.input).toHaveLength(1);
+    expect(resp.conversation).toEqual({ id: conversationId });
+  });
+
+  it("reads the history without extending it when the turn opts out of the store", async () => {
+    const calls: any[] = [];
+    const client = nativeClient(calls);
+
+    await client.responses.create({
+      model: "m",
+      input: "just asking",
+      conversation: conversationId,
+      store: false,
+      stream: false,
+    });
+
+    const post = calls.find((c) => c.path === "/responses");
+    expect(post.body).not.toHaveProperty("conversation");
+    expect(post.body.input).toHaveLength(3);
+    expect(calls.some((c) => c.method === "POST" && c !== post)).toBe(false);
+  });
+
+  // The account that answers cannot read a conversation another one holds.
+  it.each([
+    ["another key", { apiKey: "sk-b" }],
+    ["another base URL", { baseUrl: "https://eu.api.openai.com/v1" }],
+  ])("replays and appends when the store uses %s", async (_name, config) => {
+    const calls: any[] = [];
+    const client = nativeClient(calls, {}, config);
+
+    await client.responses.create({
+      model: "m",
+      input: "and the next one",
+      conversation: conversationId,
+      stream: false,
+    });
+
+    const post = calls.find((c) => c.path === "/responses");
+    expect(post.body).not.toHaveProperty("conversation");
+    expect(post.body.input).toHaveLength(3);
+    expect(calls.at(-1)).toMatchObject({
+      method: "POST",
+      path: `/conversations/${conversationId}/items`,
+    });
+  });
+});
+
 describe("request-level maxIterations", () => {
   const neverFetch = (async () => {
     throw new Error("backend must not be contacted");
