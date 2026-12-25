@@ -386,3 +386,90 @@ describe("itemsToMessages MCP call replay", () => {
     expect(msgs[3]).not.toHaveProperty("reasoning_details");
   });
 });
+
+describe("itemsToMessages tool calls no host would refuse", () => {
+  const call = (id: string, args = "{}") => ({
+    type: "function_call" as const,
+    call_id: id,
+    name: "lookup",
+    arguments: args,
+  });
+  const user = (content: string) => ({
+    type: "message" as const,
+    role: "user" as const,
+    content,
+  });
+
+  it("answers a call that was left open, right behind it", () => {
+    const msgs = itemsToMessages(
+      [user("hi"), call("call_1"), user("never mind")],
+      "hello?",
+      undefined,
+    );
+
+    expect(msgs.map((m) => m.role)).toEqual([
+      "user",
+      "assistant",
+      "tool",
+      "user",
+      "user",
+    ]);
+    expect(msgs[2]).toEqual({
+      role: "tool",
+      tool_call_id: "call_1",
+      content: "This call was never answered, so it has no result.",
+    });
+  });
+
+  it("answers only the open one of several", () => {
+    const msgs = itemsToMessages(
+      [user("hi"), call("call_1"), call("call_2")],
+      [
+        { type: "function_call_output", call_id: "call_1", output: "42" },
+        user("go on"),
+      ],
+      undefined,
+    );
+
+    expect(
+      msgs.flatMap((m) => (m.role === "tool" ? [m.tool_call_id] : [])).sort(),
+    ).toEqual(["call_1", "call_2"]);
+    expect(msgs.map((m) => m.role)).toEqual([
+      "user",
+      "assistant",
+      "tool",
+      "tool",
+      "user",
+    ]);
+    expect(msgs).toContainEqual({
+      role: "tool",
+      tool_call_id: "call_1",
+      content: "42",
+    });
+  });
+
+  it("leaves a call the new input answers as it is", () => {
+    const msgs = itemsToMessages(
+      [user("hi"), call("call_1")],
+      [{ type: "function_call_output", call_id: "call_1", output: "42" }],
+      undefined,
+    );
+
+    expect(msgs.filter((m) => m.role === "tool")).toEqual([
+      { role: "tool", tool_call_id: "call_1", content: "42" },
+    ]);
+  });
+
+  it.each([
+    ['{"q":"abc"}', '{"q":"abc"}'],
+    ['{"q":"ab', "{}"],
+    ["", "{}"],
+    ["[1]", "{}"],
+  ])("replays the arguments %j as %j", (stored, sent) => {
+    const msgs = itemsToMessages([call("call_1", stored)], "hi", undefined);
+
+    expect(msgs[0]).toMatchObject({
+      tool_calls: [{ function: { arguments: sent } }],
+    });
+  });
+});

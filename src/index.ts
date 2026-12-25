@@ -41,6 +41,7 @@ export {
   type OllamaCompatProviderConfig,
   type OllamaNativeProviderConfig,
   type BackendAdapter,
+  type RetryOptions,
   type OpenAICompatAdapterOptions,
   type OllamaAdapterOptions,
   type OpenRouterAdapterOptions,

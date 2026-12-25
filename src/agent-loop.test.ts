@@ -502,7 +502,10 @@ describe("backend resolution", () => {
 
 // The loop opens MCP connections itself, so the connection class is swapped for
 // an in-memory fake that records every tool call it executes.
-const mcpState = vi.hoisted(() => ({ calls: [] as string[] }));
+const mcpState = vi.hoisted(() => ({
+  calls: [] as string[],
+  args: [] as unknown[],
+}));
 
 vi.mock("./mcp/client.js", async (importOriginal) => {
   const mod = await importOriginal<typeof import("./mcp/client.js")>();
@@ -517,8 +520,9 @@ vi.mock("./mcp/client.js", async (importOriginal) => {
         },
       ];
     }
-    async call(name: string) {
+    async call(name: string, args: unknown) {
       mcpState.calls.push(name);
+      mcpState.args.push(args);
       return { output: `result-${mcpState.calls.length}`, isError: false };
     }
     async close() {}
@@ -793,4 +797,304 @@ describe("tool calls across turns", () => {
       { role: "user", content: "and again" },
     ]);
   });
+});
+
+// ---- calls that cannot run ---------------------------------------------------
+
+type FinishReason = ChatCompletionResponse["choices"][0]["finish_reason"];
+
+/** One scripted model message: text, tool calls as [name, arguments], or both. */
+interface ModelMessage {
+  text?: string;
+  calls?: Array<[name: string, args: string]>;
+  /** Defaults to what a healthy provider sends; null breaks the stream off. */
+  finish?: FinishReason;
+}
+
+/** Plays `script` on both of the loop's paths and records what it was sent. */
+const scriptedBackend = (
+  script: ModelMessage[],
+  captured: ChatCompletionRequest[],
+): BackendAdapter => {
+  const next = (req: ChatCompletionRequest) => {
+    captured.push(structuredClone(req));
+    const { text, calls, finish } = script[captured.length - 1]!;
+    return {
+      text,
+      tool_calls: calls?.map(([name, args], i) => ({
+        id: `call_${captured.length}_${i}`,
+        type: "function" as const,
+        function: { name, arguments: args },
+      })),
+      finish: finish === undefined ? (calls ? "tool_calls" : "stop") : finish,
+    } as const;
+  };
+  return {
+    name: "scripted",
+    mode: "completions",
+    complete: async (req) => {
+      const { text, tool_calls, finish } = next(req);
+      return {
+        ...completion(),
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: text ?? null, tool_calls },
+            finish_reason: finish,
+          },
+        ],
+      };
+    },
+    stream: async function* (req) {
+      const { text, tool_calls, finish } = next(req);
+      if (text) yield streamChunk({ content: text });
+      for (const [index, call] of (tool_calls ?? []).entries()) {
+        const { arguments: args, name } = call.function;
+        yield streamChunk({
+          tool_calls: [
+            { index, id: call.id, type: "function", function: { name } },
+          ],
+        });
+        if (args) {
+          yield streamChunk({
+            tool_calls: [{ index, function: { arguments: args } }],
+          });
+        }
+      }
+      if (finish) yield streamChunk({}, finish);
+    },
+  };
+};
+
+const streamed = async (
+  agent: AgentLoop,
+  ctx: Parameters<AgentLoop["run"]>[0],
+) => {
+  const gen = agent.stream(ctx);
+  for (;;) {
+    const r = await gen.next();
+    if (r.done) return r.value;
+  }
+};
+
+describe.each([
+  [
+    "run",
+    (agent: AgentLoop, ctx: Parameters<AgentLoop["run"]>[0]) => agent.run(ctx),
+  ],
+  ["stream", streamed],
+])("a tool call that cannot run, on %s()", (path, execute) => {
+  beforeEach(() => {
+    mcpState.calls.length = 0;
+    mcpState.args.length = 0;
+  });
+
+  const clientTool = {
+    type: "function" as const,
+    name: "open_map",
+    parameters: { type: "object", properties: {} },
+  };
+  const turn = async (
+    script: ModelMessage[],
+    request: Partial<CreateResponseRequest> = {},
+  ) => {
+    const captured: ChatCompletionRequest[] = [];
+    const agent = new AgentLoop({ backend: scriptedBackend(script, captured) });
+    const result = await execute(agent, {
+      request: {
+        model: "test-model",
+        input: "hi",
+        tools: [mcpTool],
+        ...request,
+      },
+      history: [],
+    });
+    return {
+      captured,
+      result,
+      text: result.items.flatMap((it) =>
+        it.type === "message"
+          ? it.content.map((c) => "text" in c && c.text)
+          : [],
+      ),
+      calls: result.items.filter((it) => it.type === "mcp_call"),
+      open: result.items.filter((it) => it.type === "function_call"),
+    };
+  };
+  /** The last message of a request: what the model was told about its call. */
+  const told = (req: ChatCompletionRequest) =>
+    req.messages[req.messages.length - 1]!.content as string;
+
+  it("tells the model about a tool that does not exist, and lets it go on", async () => {
+    const { captured, result, text, calls, open } = await turn([
+      { calls: [["look_up", '{"q":1}']] },
+      { calls: [["lookup", '{"q":1}']] },
+      { text: "Found it." },
+    ]);
+
+    expect(told(captured[1])).toBe(
+      'Nothing ran: there is no tool named "look_up". The tools you can call are: lookup.',
+    );
+    expect(mcpState.calls).toEqual(["lookup"]);
+    expect(text).toEqual(["Found it."]);
+    expect(result.status).toBeUndefined();
+    expect(open).toEqual([]);
+    expect(calls).toMatchObject([
+      { name: "look_up", server_label: "unknown", output: null },
+      { name: "lookup", server_label: "docs", error: null },
+    ]);
+  });
+
+  it("answers a call made when no tools are offered at all", async () => {
+    const { captured, text } = await turn(
+      [{ calls: [["lookup", "{}"]] }, { text: "I can't look that up." }],
+      { tools: undefined },
+    );
+
+    expect(told(captured[1])).toContain("No tools are available right now.");
+    expect(text).toEqual(["I can't look that up."]);
+  });
+
+  it("still hands the client the calls it declared a function for", async () => {
+    const { captured, open, calls } = await turn(
+      [{ calls: [["open_map", "{}"]] }],
+      { tools: [mcpTool, clientTool] },
+    );
+
+    expect(captured).toHaveLength(1);
+    expect(open).toMatchObject([{ name: "open_map" }]);
+    expect(calls).toEqual([]);
+  });
+
+  it("answers its own calls before it returns the client's", async () => {
+    const { result, calls, open } = await turn(
+      [
+        {
+          calls: [
+            ["open_map", "{}"],
+            ["lookup", "{}"],
+            ["nope", "{}"],
+          ],
+        },
+      ],
+      { tools: [mcpTool, clientTool] },
+    );
+
+    expect(calls).toMatchObject([
+      { name: "lookup", output: "result-1" },
+      { name: "nope", output: null },
+    ]);
+    expect(open).toMatchObject([{ name: "open_map" }]);
+    // Last, so that the client's answer follows it directly in the history.
+    expect(result.items[result.items.length - 1]).toBe(open[0]);
+  });
+
+  it.each([
+    ["broken off", '{"q":"abc', "not valid JSON"],
+    ["a list", "[1,2]", "not a JSON object"],
+    ["a string", '"abc"', "not a JSON object"],
+  ])(
+    "does not run a tool whose arguments are %s, and asks for them again",
+    async (_what, args, problem) => {
+      const { captured, text, calls } = await turn([
+        { calls: [["lookup", args]] },
+        { calls: [["lookup", '{"q":"abc"}']] },
+        { text: "Done." },
+      ]);
+
+      expect(mcpState.args).toEqual([{ q: "abc" }]);
+      expect(told(captured[1])).toContain(`its arguments are ${problem}`);
+      // Hosts that parse the history would refuse the broken text itself.
+      const assistant = captured[1].messages.find(
+        (m) => m.role === "assistant",
+      );
+      expect(assistant).toMatchObject({
+        tool_calls: [{ function: { name: "lookup", arguments: "{}" } }],
+      });
+      expect(calls[0]).toMatchObject({ arguments: args, output: null });
+      expect(text).toEqual(["Done."]);
+    },
+  );
+
+  it.each(["", "{}", "null"])(
+    "runs a tool without arguments when the model sends %j",
+    async (args) => {
+      const { captured } = await turn([
+        { calls: [["lookup", args]] },
+        { text: "Done." },
+      ]);
+
+      expect(mcpState.args).toEqual([{}]);
+      expect(captured[1].messages).toContainEqual(
+        expect.objectContaining({
+          tool_calls: [
+            expect.objectContaining({
+              function: { name: "lookup", arguments: "{}" },
+            }),
+          ],
+        }),
+      );
+    },
+  );
+
+  it("does not take a call the output limit cut off for one without arguments", async () => {
+    const { captured, text } = await turn([
+      {
+        calls: [
+          ["lookup", '{"q":1}'],
+          ["lookup", ""],
+        ],
+        finish: "length",
+      },
+      { text: "Done." },
+    ]);
+
+    expect(mcpState.args).toEqual([{ q: 1 }]);
+    expect(told(captured[1])).toContain("reached the output limit");
+    expect(text).toEqual(["Done."]);
+  });
+
+  it("ends the turn when the model keeps running into its output limit", async () => {
+    const cutOff: ModelMessage = {
+      calls: [["lookup", '{"code":"import']],
+      finish: "length",
+    };
+    const { captured, result, open } = await turn([
+      cutOff,
+      cutOff,
+      { calls: [["lookup", "{}"]] }, // a call that fits starts the count again
+      cutOff,
+      cutOff,
+      cutOff,
+      { text: "never asked for" },
+    ]);
+
+    expect(captured).toHaveLength(6);
+    expect(result.status).toBe("incomplete");
+    expect(result.incompleteDetails).toEqual({ reason: "max_output_tokens" });
+    expect(open).toEqual([]);
+  });
+
+  if (path === "stream") {
+    it("does not run a call the stream broke off in", async () => {
+      const { captured, text } = await turn([
+        { calls: [["lookup", '{"q":']], finish: null },
+        { text: "Done." },
+      ]);
+
+      expect(mcpState.calls).toEqual([]);
+      expect(told(captured[1])).toContain("was cut off before the call");
+      expect(text).toEqual(["Done."]);
+    });
+
+    it("reports an answer that broke off as incomplete, with what arrived", async () => {
+      const { result, text } = await turn([
+        { text: "Your total is", finish: null },
+      ]);
+
+      expect(text).toEqual(["Your total is"]);
+      expect(result.status).toBe("incomplete");
+      expect(result.incompleteDetails).toEqual({ reason: "interrupted" });
+    });
+  }
 });

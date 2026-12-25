@@ -44,6 +44,10 @@ import {
 } from "./translate/response.js";
 import { translateChunkStream, type StreamEvent } from "./translate/stream.js";
 import {
+  parseToolArguments,
+  replayableToolArguments,
+} from "./translate/tool-arguments.js";
+import {
   genMcpApprovalId,
   genMcpCallId,
   genMcpListId,
@@ -65,6 +69,13 @@ export interface AgentLoopDeps {
 
 /** Round-trip cap when neither the request nor the client sets one. */
 export const DEFAULT_MAX_ITERATIONS = 30;
+
+/**
+ * How many messages in a row may be cut off inside a tool call before the
+ * turn ends. The model is told each time and can write a shorter call, but
+ * every attempt costs a full output limit.
+ */
+const MAX_CUT_OFF_CALLS = 3;
 
 /**
  * Resolves the round-trip cap for one run: the request's `maxIterations`,
@@ -93,6 +104,10 @@ export function resolveMaxIterations(
  * (or pauses for approval), and repeats until the backend returns a response
  * with no tool calls or with a plain function_call that the client must
  * handle.
+ *
+ * A call that cannot run — no such tool, or arguments that are not a JSON
+ * object — is answered with the reason, and the model gets to correct it. It
+ * must not end the turn: nobody else would ever answer it.
  *
  * Returns the list of OutputItems produced during this request (to be both
  * appended to conversation history and surfaced on the ResponseObject) plus
@@ -125,6 +140,7 @@ export class AgentLoop {
     const producedItems: OutputItem[] = [...mcpSetup.listItems];
     let usage: Usage | null = null;
     let servedTier: string | null = null;
+    let cutOffCalls = 0;
 
     try {
       let messages = itemsToMessages(
@@ -147,6 +163,7 @@ export class AgentLoop {
         );
         const resp = await complete.call(backend, req, ctx.signal);
         usage = mergeUsage(usage, translateUsage(resp.usage));
+        ctx.onUsage?.(usage);
         servedTier = resp.service_tier ?? servedTier;
 
         const {
@@ -167,34 +184,28 @@ export class AgentLoop {
             ...terminalStatus(finishReason),
           };
 
-        // Split tool calls into MCP (server-executed) vs client function tools.
-        const { mcpCalls, clientCalls } = classifyCalls(
+        const { loopCalls, clientCalls } = classifyCalls(
           pendingFcs,
           mcpSetup.toolToServer,
+          clientFunctionTools,
         );
-        if (clientCalls.length > 0) {
-          // Client must execute these; stop and return them as function_call items.
-          // (Mixed batches: we still surface the MCP items we already executed.)
-          return {
-            items: producedItems,
-            usage,
-            serviceTier: servedTier,
-            ...terminalStatus(finishReason),
-          };
-        }
 
-        // Execute MCP calls in the order the model requested them.
+        // Answer the loop's own calls in the order the model requested them.
         const toolMessages: ChatMessage[] = [];
-        for (const fc of mcpCalls) {
-          const server = mcpSetup.toolToServer.get(fc.name)!;
-          const mcpOutcome = await this.invokeMcp(server, fc);
-          if (mcpOutcome.kind === "approval") {
-            // Emit the approval request item and stop — client must resume by
-            // providing an mcp_approval_response in a follow-up request.
-            producedItems.push(mcpOutcome.item);
-            // Remove the surrogate function_call from produced items (we don't
-            // want to expose internal plumbing when pausing for approval).
-            removeFunctionCall(producedItems, fc.call_id);
+        for (const fc of loopCalls) {
+          const outcome = await this.answerCall(
+            fc,
+            mcpSetup.toolToServer,
+            chatTools,
+            finishReason,
+          );
+          // The Responses API surfaces the execution as an mcp_call item, not
+          // a raw function_call.
+          removeFunctionCall(producedItems, fc.call_id);
+          producedItems.push(outcome.item);
+          if (outcome.kind === "approval") {
+            // Stop — client must resume by providing an mcp_approval_response
+            // in a follow-up request.
             return {
               items: producedItems,
               usage,
@@ -202,15 +213,23 @@ export class AgentLoop {
               ...terminalStatus(finishReason),
             };
           }
-          producedItems.push(mcpOutcome.item);
-          // Remove surrogate function_call: the Responses API surfaces the
-          // execution as an mcp_call item, not a raw function_call.
-          removeFunctionCall(producedItems, fc.call_id);
-          toolMessages.push({
-            role: "tool",
-            tool_call_id: fc.call_id,
-            content: mcpOutcome.item.output ?? mcpOutcome.item.error ?? "",
-          });
+          toolMessages.push(toolResultMessage(fc, outcome.item));
+        }
+
+        cutOffCalls = loopCalls.some((fc) => isCutOff(fc, finishReason))
+          ? cutOffCalls + 1
+          : 0;
+        // The turn ends on calls only the client can execute, returned as
+        // function_call items after the ones that have their answer — or on a
+        // model that keeps running into its output limit.
+        if (clientCalls.length > 0 || cutOffCalls === MAX_CUT_OFF_CALLS) {
+          moveToEnd(producedItems, clientCalls);
+          return {
+            items: producedItems,
+            usage,
+            serviceTier: servedTier,
+            ...terminalStatus(finishReason),
+          };
         }
 
         // Feed results back and loop.
@@ -265,6 +284,7 @@ export class AgentLoop {
     const producedItems: OutputItem[] = [];
     let usage: Usage | null = null;
     let servedTier: string | null = null;
+    let cutOffCalls = 0;
     let seq = 0;
 
     // Emit mcp_list_tools items up-front so clients see which tools are available.
@@ -338,8 +358,10 @@ export class AgentLoop {
         }
 
         usage = mergeUsage(usage, stepResult.usage);
+        ctx.onUsage?.(usage);
         servedTier = stepResult.serviceTier ?? servedTier;
         producedItems.push(...stepResult.items);
+        const finishReason = stepResult.finishReason ?? INTERRUPTED;
 
         const pendingFcs = stepResult.items.filter(
           (it): it is FunctionCallItem => it.type === "function_call",
@@ -349,25 +371,23 @@ export class AgentLoop {
             items: producedItems,
             usage,
             serviceTier: servedTier,
-            ...terminalStatus(stepResult.finishReason),
+            ...terminalStatus(finishReason),
           };
 
-        const { mcpCalls, clientCalls } = classifyCalls(
+        const { loopCalls, clientCalls } = classifyCalls(
           pendingFcs,
           mcpSetup.toolToServer,
+          clientFunctionTools,
         );
-        if (clientCalls.length > 0)
-          return {
-            items: producedItems,
-            usage,
-            serviceTier: servedTier,
-            ...terminalStatus(stepResult.finishReason),
-          };
 
         const toolMessages: ChatMessage[] = [];
-        for (const fc of mcpCalls) {
-          const server = mcpSetup.toolToServer.get(fc.name)!;
-          const outcome = await this.invokeMcp(server, fc);
+        for (const fc of loopCalls) {
+          const outcome = await this.answerCall(
+            fc,
+            mcpSetup.toolToServer,
+            chatTools,
+            finishReason,
+          );
           removeFunctionCall(producedItems, fc.call_id);
           producedItems.push(outcome.item);
           yield {
@@ -387,14 +407,23 @@ export class AgentLoop {
               items: producedItems,
               usage,
               serviceTier: servedTier,
-              ...terminalStatus(stepResult.finishReason),
+              ...terminalStatus(finishReason),
             };
           }
-          toolMessages.push({
-            role: "tool",
-            tool_call_id: fc.call_id,
-            content: outcome.item.output ?? outcome.item.error ?? "",
-          });
+          toolMessages.push(toolResultMessage(fc, outcome.item));
+        }
+
+        cutOffCalls = loopCalls.some((fc) => isCutOff(fc, finishReason))
+          ? cutOffCalls + 1
+          : 0;
+        if (clientCalls.length > 0 || cutOffCalls === MAX_CUT_OFF_CALLS) {
+          moveToEnd(producedItems, clientCalls);
+          return {
+            items: producedItems,
+            usage,
+            serviceTier: servedTier,
+            ...terminalStatus(finishReason),
+          };
         }
 
         messages = [
@@ -511,6 +540,7 @@ export class AgentLoop {
         continue;
       }
       if (ev.type === "response.failed") {
+        ctx.onUsage?.(ev.response.usage);
         throw new Error(
           `Upstream /responses failed: ${ev.response.error?.message ?? "unknown"}`,
         );
@@ -624,13 +654,34 @@ export class AgentLoop {
     };
   }
 
+  /** Runs a call the loop owns, or answers it with the reason it cannot run. */
+  private async answerCall(
+    fc: FunctionCallItem,
+    mcp: Map<string, ResolvedMcpServer>,
+    offered: ChatTool[],
+    finishReason: string | null,
+  ): Promise<CallOutcome> {
+    const server = mcp.get(fc.name);
+    const refuse = (reason: string): CallOutcome => ({
+      kind: "done",
+      item: failedCall(fc, reason, server),
+    });
+    if (!server) return refuse(unknownTool(fc, offered));
+    if (isCutOff(fc, finishReason)) return refuse(cutOffCall(finishReason));
+    const parsed = parseToolArguments(fc.arguments);
+    if ("problem" in parsed) {
+      return refuse(
+        `The tool did not run: its arguments are ${parsed.problem}. Call it again with one complete JSON object.`,
+      );
+    }
+    return this.invokeMcp(server, fc, parsed.args);
+  }
+
   private async invokeMcp(
     server: ResolvedMcpServer,
     fc: FunctionCallItem,
-  ): Promise<
-    | { kind: "done"; item: McpCallItem }
-    | { kind: "approval"; item: McpApprovalRequestItem }
-  > {
+    args: Record<string, unknown>,
+  ): Promise<CallOutcome> {
     if (needsApproval(server.def.require_approval, fc.name)) {
       const approval: McpApprovalRequestItem = {
         type: "mcp_approval_request",
@@ -642,17 +693,8 @@ export class AgentLoop {
       return { kind: "approval", item: approval };
     }
 
-    let parsedArgs: Record<string, unknown> = {};
     try {
-      parsedArgs = fc.arguments
-        ? (JSON.parse(fc.arguments) as Record<string, unknown>)
-        : {};
-    } catch {
-      parsedArgs = {};
-    }
-
-    try {
-      const result = await server.connection.call(fc.name, parsedArgs);
+      const result = await server.connection.call(fc.name, args);
       const item: McpCallItem = {
         type: "mcp_call",
         id: genMcpCallId(),
@@ -667,20 +709,7 @@ export class AgentLoop {
       return { kind: "done", item };
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      return {
-        kind: "done",
-        item: {
-          type: "mcp_call",
-          id: genMcpCallId(),
-          call_id: fc.call_id,
-          server_label: server.def.server_label,
-          name: fc.name,
-          arguments: fc.arguments,
-          output: null,
-          error: msg,
-          approval_request_id: null,
-        },
-      };
+      return { kind: "done", item: failedCall(fc, msg, server) };
     }
   }
 }
@@ -706,6 +735,11 @@ export interface AgentRunContext {
    * the turn there.
    */
   onUpstreamResponseId?: (id: string) => void;
+  /**
+   * Called after each backend round-trip with what the turn has used so far.
+   * A turn that fails later has no result to report it on.
+   */
+  onUsage?: (usage: Usage | null) => void;
 }
 
 export interface AgentRunResult {
@@ -743,15 +777,22 @@ interface ResolvedMcpServer {
   toolNames: Set<string>;
 }
 
+type CallOutcome =
+  | { kind: "done"; item: McpCallItem }
+  | { kind: "approval"; item: McpApprovalRequestItem };
+
 // ---- helpers ----
+
+/** Stands in for the `finish_reason` of a stream that ended without one. */
+const INTERRUPTED = "interrupted";
 
 /**
  * Maps a chat-completions `finish_reason` onto the Responses-API terminal
  * status. `"stop"`/`"tool_calls"` are ordinary completions; the two capped
- * reasons become `incomplete` so a caller can tell a model that finished from
- * one the cap cut off. Without this the completions path — the default one —
- * reports a truncated turn as fully completed and never emits
- * `response.incomplete`.
+ * reasons and an interrupted stream become `incomplete` so a caller can tell
+ * a model that finished from one that was cut off. Without this the
+ * completions path — the default one — reports a truncated turn as fully
+ * completed and never emits `response.incomplete`.
  */
 function terminalStatus(finishReason: string | null | undefined): {
   status?: ResponseStatus;
@@ -767,6 +808,12 @@ function terminalStatus(finishReason: string | null | undefined): {
     return {
       status: "incomplete",
       incompleteDetails: { reason: "content_filter" },
+    };
+  }
+  if (finishReason === INTERRUPTED) {
+    return {
+      status: "incomplete",
+      incompleteDetails: { reason: "interrupted" },
     };
   }
   return {};
@@ -835,17 +882,81 @@ function buildChatRequest(
   };
 }
 
+/**
+ * Splits a message's tool calls into the ones the client declared a
+ * `function` tool for, which only it can execute, and all others, which are
+ * the loop's to answer: MCP tools, and names the request offers no tool for.
+ */
 function classifyCalls(
   fcs: FunctionCallItem[],
   mcp: Map<string, ResolvedMcpServer>,
-): { mcpCalls: FunctionCallItem[]; clientCalls: FunctionCallItem[] } {
-  const mcpCalls: FunctionCallItem[] = [];
+  clientTools: ChatFunctionTool[],
+): { loopCalls: FunctionCallItem[]; clientCalls: FunctionCallItem[] } {
+  const declared = new Set(clientTools.map((t) => t.function.name));
+  const loopCalls: FunctionCallItem[] = [];
   const clientCalls: FunctionCallItem[] = [];
   for (const fc of fcs) {
-    if (mcp.has(fc.name)) mcpCalls.push(fc);
-    else clientCalls.push(fc);
+    if (declared.has(fc.name) && !mcp.has(fc.name)) clientCalls.push(fc);
+    else loopCalls.push(fc);
   }
-  return { mcpCalls, clientCalls };
+  return { loopCalls, clientCalls };
+}
+
+/**
+ * Whether a call was cut off with the message it is in. Empty arguments count
+ * there: in a message that ended normally they mean "none", in one that broke
+ * off they mean the model had not started on them.
+ */
+function isCutOff(fc: FunctionCallItem, finishReason: string | null): boolean {
+  if (terminalStatus(finishReason).status !== "incomplete") return false;
+  return !fc.arguments.trim() || "problem" in parseToolArguments(fc.arguments);
+}
+
+function cutOffCall(finishReason: string | null): string {
+  return finishReason === "length"
+    ? "The tool did not run: your message reached the output limit before the call was complete. Call it again with shorter arguments, or split the work over several calls."
+    : "The tool did not run: your message was cut off before the call was complete. Call it again.";
+}
+
+function unknownTool(fc: FunctionCallItem, offered: ChatTool[]): string {
+  const names = offered.flatMap((t) =>
+    t.type === "function" ? [t.function.name] : [],
+  );
+  return `Nothing ran: there is no tool named "${fc.name}". ${
+    names.length
+      ? `The tools you can call are: ${names.join(", ")}.`
+      : "No tools are available right now."
+  }`;
+}
+
+/** The record of a call that produced no output, with the reason why. */
+function failedCall(
+  fc: FunctionCallItem,
+  error: string,
+  server?: ResolvedMcpServer,
+): McpCallItem {
+  return {
+    type: "mcp_call",
+    id: genMcpCallId(),
+    call_id: fc.call_id,
+    server_label: server?.def.server_label ?? "unknown",
+    name: fc.name,
+    arguments: fc.arguments,
+    output: null,
+    error,
+    approval_request_id: null,
+  };
+}
+
+function toolResultMessage(
+  fc: FunctionCallItem,
+  item: McpCallItem,
+): ChatMessage {
+  return {
+    role: "tool",
+    tool_call_id: fc.call_id,
+    content: item.output ?? item.error ?? "",
+  };
 }
 
 function assistantToolCallMessage(
@@ -855,7 +966,10 @@ function assistantToolCallMessage(
   const tool_calls: ChatToolCall[] = fcs.map((fc) => ({
     id: fc.call_id,
     type: "function",
-    function: { name: fc.name, arguments: fc.arguments ?? "" },
+    function: {
+      name: fc.name,
+      arguments: replayableToolArguments(fc.arguments),
+    },
   }));
   const msg: ChatMessage = { role: "assistant", content: null, tool_calls };
   if (reasoning?.length)
@@ -887,6 +1001,14 @@ function removeFunctionCall(items: OutputItem[], callId: string): void {
       (it as FunctionCallItem).call_id === callId,
   );
   if (idx >= 0) items.splice(idx, 1);
+}
+
+/** Puts calls that still wait for an answer behind the ones that have one. */
+function moveToEnd(items: OutputItem[], calls: FunctionCallItem[]): void {
+  for (const fc of calls) {
+    items.splice(items.indexOf(fc), 1);
+    items.push(fc);
+  }
 }
 
 export function mergeUsage(a: Usage | null, b: Usage | null): Usage | null {

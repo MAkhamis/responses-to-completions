@@ -142,10 +142,13 @@ export type StreamEvent =
  * Lifecycle per choice:
  *   1. First content delta  → output_item.added (message) + content_part.added
  *      then output_text.delta* per chunk, then output_text.done + content_part.done
- *      + output_item.done on finish.
+ *      + output_item.done once the stream has ended.
  *   2. First tool_call delta → output_item.added (function_call) then
  *      function_call_arguments.delta* per chunk, then function_call_arguments.done
- *      + output_item.done on finish.
+ *      + output_item.done once the stream has ended.
+ *
+ * A stream that ends without a `finish_reason` was interrupted. Its items are
+ * closed as `incomplete`, with the text that did arrive.
  *
  * Assumes single-choice responses (n=1); multi-choice is intentionally
  * unsupported since the Responses API surfaces only one response stream.
@@ -163,7 +166,7 @@ export async function* translateChunkStream(
     items: OutputItem[];
     usage: ReturnType<typeof translateUsage>;
     serviceTier: string | null;
-    /** Terminal `finish_reason` of this turn, for incomplete-status mapping. */
+    /** The model's `finish_reason`; null when the stream broke off before one. */
     finishReason: string | null;
   }
 > {
@@ -187,7 +190,6 @@ export async function* translateChunkStream(
     outputIndex: number;
     item: FunctionCallItem;
     argsBuf: string;
-    doneEmitted: boolean;
   };
   const tools = new Map<number, ToolState>();
 
@@ -349,7 +351,7 @@ export async function* translateChunkStream(
             status: "in_progress",
           };
           const outputIndex = nextOutputIndex++;
-          state = { outputIndex, item, argsBuf: "", doneEmitted: false };
+          state = { outputIndex, item, argsBuf: "" };
           tools.set(tc.index, state);
           yield {
             type: "response.output_item.added",
@@ -377,104 +379,94 @@ export async function* translateChunkStream(
       }
     }
 
-    // --- finish ---
-    if (choice.finish_reason) {
-      finishReason = choice.finish_reason;
-      if (reasoningItem) {
-        reasoningItem.status = "completed";
-        reasoningItem.content = [
-          { type: "reasoning_text", text: reasoningText },
-        ];
-        if (encryptedBlobs.length > 0) {
-          reasoningItem.encrypted_content = JSON.stringify(encryptedBlobs);
-          reasoningItem.model = initialResponse.model;
-          encryptedBlobs.length = 0;
-        }
-        yield {
-          type: "response.reasoning_summary_text.done",
-          sequence_number: nextSeq(),
-          item_id: reasoningItem.id,
-          output_index: reasoningOutputIndex,
-          text: reasoningText,
-        };
-        yield {
-          type: "response.output_item.done",
-          sequence_number: nextSeq(),
-          output_index: reasoningOutputIndex,
-          item: reasoningItem,
-        };
-      }
-      if (messageItem) {
-        if (contentOpen) {
-          yield {
-            type: "response.output_text.done",
-            sequence_number: nextSeq(),
-            item_id: messageItem.id,
-            output_index: messageOutputIndex,
-            content_index: 0,
-            text: messageText,
-          };
-          yield {
-            type: "response.content_part.done",
-            sequence_number: nextSeq(),
-            item_id: messageItem.id,
-            output_index: messageOutputIndex,
-            content_index: 0,
-            part: {
-              type: "output_text",
-              text: messageText,
-              annotations: [...annotations],
-            },
-          };
-        }
-        messageItem.status = "completed";
-        messageItem.content =
-          messageText || annotations.length
-            ? [
-                {
-                  type: "output_text",
-                  text: messageText,
-                  ...(annotations.length
-                    ? { annotations: [...annotations] }
-                    : {}),
-                },
-              ]
-            : [];
-        yield {
-          type: "response.output_item.done",
-          sequence_number: nextSeq(),
-          output_index: messageOutputIndex,
-          item: messageItem,
-        };
-      }
-      for (const state of [...tools.values()].sort(
-        (a, b) => a.outputIndex - b.outputIndex,
-      )) {
-        if (state.doneEmitted) continue;
-        state.item.arguments = state.argsBuf;
-        state.item.status = "completed";
-        yield {
-          type: "response.function_call_arguments.done",
-          sequence_number: nextSeq(),
-          item_id: state.item.id!,
-          output_index: state.outputIndex,
-          arguments: state.argsBuf,
-        };
-        yield {
-          type: "response.output_item.done",
-          sequence_number: nextSeq(),
-          output_index: state.outputIndex,
-          item: state.item,
-        };
-        state.doneEmitted = true;
-      }
-    }
+    if (choice.finish_reason) finishReason = choice.finish_reason;
   }
 
-  if (reasoningItem && encryptedBlobs.length > 0) {
-    reasoningItem.encrypted_content = JSON.stringify(encryptedBlobs);
-    // Pin to the requested model — encrypted payloads only replay there.
-    reasoningItem.model = initialResponse.model;
+  // Items are closed here rather than on `finish_reason`: OpenRouter repeats
+  // it on its closing usage chunk, and a stream that breaks off never sends
+  // one. Without it, what arrived is all there is, but not all there was.
+  const status = finishReason === null ? "incomplete" : "completed";
+  if (reasoningItem) {
+    reasoningItem.status = status;
+    reasoningItem.content = [{ type: "reasoning_text", text: reasoningText }];
+    if (encryptedBlobs.length > 0) {
+      reasoningItem.encrypted_content = JSON.stringify(encryptedBlobs);
+      // Pin to the requested model — encrypted payloads only replay there.
+      reasoningItem.model = initialResponse.model;
+    }
+    yield {
+      type: "response.reasoning_summary_text.done",
+      sequence_number: nextSeq(),
+      item_id: reasoningItem.id,
+      output_index: reasoningOutputIndex,
+      text: reasoningText,
+    };
+    yield {
+      type: "response.output_item.done",
+      sequence_number: nextSeq(),
+      output_index: reasoningOutputIndex,
+      item: reasoningItem,
+    };
+  }
+  if (messageItem) {
+    if (contentOpen) {
+      yield {
+        type: "response.output_text.done",
+        sequence_number: nextSeq(),
+        item_id: messageItem.id,
+        output_index: messageOutputIndex,
+        content_index: 0,
+        text: messageText,
+      };
+      yield {
+        type: "response.content_part.done",
+        sequence_number: nextSeq(),
+        item_id: messageItem.id,
+        output_index: messageOutputIndex,
+        content_index: 0,
+        part: {
+          type: "output_text",
+          text: messageText,
+          annotations: [...annotations],
+        },
+      };
+    }
+    messageItem.status = status;
+    messageItem.content =
+      messageText || annotations.length
+        ? [
+            {
+              type: "output_text",
+              text: messageText,
+              ...(annotations.length ? { annotations: [...annotations] } : {}),
+            },
+          ]
+        : [];
+    yield {
+      type: "response.output_item.done",
+      sequence_number: nextSeq(),
+      output_index: messageOutputIndex,
+      item: messageItem,
+    };
+  }
+  for (const state of [...tools.values()].sort(
+    (a, b) => a.outputIndex - b.outputIndex,
+  )) {
+    state.item.arguments = state.argsBuf;
+    state.item.status = status;
+    yield {
+      type: "response.function_call_arguments.done",
+      sequence_number: nextSeq(),
+      item_id: state.item.id!,
+      output_index: state.outputIndex,
+      arguments: state.argsBuf,
+    };
+    yield {
+      type: "response.output_item.done",
+      sequence_number: nextSeq(),
+      output_index: state.outputIndex,
+      item: state.item,
+    };
   }
 
   // Assemble final items in output-index order.

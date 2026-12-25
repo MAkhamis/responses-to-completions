@@ -16,8 +16,15 @@ import type {
   ResponseObject,
 } from "../types/responses.js";
 import type { StreamEvent } from "../translate/stream.js";
-import { describeErrorBody } from "../util/http.js";
 import type { BackendAdapter } from "./adapter.js";
+import {
+  BackendError,
+  openChunkStream,
+  readAnswer,
+  request,
+  resolveMaxRetries,
+  type RetryOptions,
+} from "./request.js";
 import { parseSSE } from "./sse.js";
 import {
   audioBlob,
@@ -25,7 +32,7 @@ import {
   normalizeTranscription,
 } from "./transcription.js";
 
-export interface OpenAICompatAdapterOptions {
+export interface OpenAICompatAdapterOptions extends RetryOptions {
   /** Base URL without trailing endpoint, e.g. "https://api.openai.com/v1". */
   baseUrl: string;
   apiKey?: string;
@@ -64,11 +71,13 @@ export class OpenAICompatAdapter implements BackendAdapter {
   readonly mode: "completions" | "responses";
   private baseUrl: string;
   private fetch: typeof fetch;
+  private maxRetries: number;
 
   constructor(private opts: OpenAICompatAdapterOptions) {
     this.baseUrl = opts.baseUrl.replace(/\/+$/, "");
     this.fetch = opts.fetch ?? fetch;
     this.mode = opts.endpoint ?? "completions";
+    this.maxRetries = resolveMaxRetries("OpenAICompatAdapter", opts.maxRetries);
   }
 
   private headers(extra?: Record<string, string>) {
@@ -112,23 +121,37 @@ export class OpenAICompatAdapter implements BackendAdapter {
     return out;
   }
 
+  private post<T>(
+    path: string,
+    init: RequestInit,
+    signal: AbortSignal | undefined,
+    read: (res: Response) => Promise<T>,
+  ): Promise<T> {
+    return request({
+      fetch: this.fetch,
+      url: `${this.baseUrl}${path}`,
+      init,
+      maxRetries: this.maxRetries,
+      signal,
+      read,
+    });
+  }
+
   // ---- chat-completions endpoint ------------------------------------------
   async complete(
     req: ChatCompletionRequest,
     signal?: AbortSignal,
   ): Promise<ChatCompletionResponse> {
     assertNoUrlFileData(req);
-    const res = await this.fetch(`${this.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify({ ...this.prepare(req), stream: false }),
+    return this.post(
+      "/chat/completions",
+      {
+        headers: this.headers(),
+        body: JSON.stringify({ ...this.prepare(req), stream: false }),
+      },
       signal,
-    });
-    if (!res.ok) {
-      const body = await res.text();
-      throw new BackendError(res.status, body);
-    }
-    return (await res.json()) as ChatCompletionResponse;
+      readAnswer<ChatCompletionResponse>,
+    );
   }
 
   async *stream(
@@ -136,23 +159,22 @@ export class OpenAICompatAdapter implements BackendAdapter {
     signal?: AbortSignal,
   ): AsyncGenerator<ChatCompletionChunk> {
     assertNoUrlFileData(req);
-    const res = await this.fetch(`${this.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: this.headers({ accept: "text/event-stream" }),
-      body: JSON.stringify({
-        ...this.prepare(req),
-        stream: true,
-        stream_options: { include_usage: true, ...(req.stream_options ?? {}) },
-      }),
+    yield* await this.post(
+      "/chat/completions",
+      {
+        headers: this.headers({ accept: "text/event-stream" }),
+        body: JSON.stringify({
+          ...this.prepare(req),
+          stream: true,
+          stream_options: {
+            include_usage: true,
+            ...(req.stream_options ?? {}),
+          },
+        }),
+      },
       signal,
-    });
-    if (!res.ok || !res.body) {
-      const body = await res.text().catch(() => "(no body)");
-      throw new BackendError(res.status, body);
-    }
-    for await (const ev of parseSSE<ChatCompletionChunk>(res.body)) {
-      yield ev;
-    }
+      openChunkStream,
+    );
   }
 
   // ---- responses endpoint -------------------------------------------------
@@ -160,53 +182,45 @@ export class OpenAICompatAdapter implements BackendAdapter {
     req: CreateResponseRequest,
     signal?: AbortSignal,
   ): Promise<ResponseObject> {
-    const res = await this.fetch(`${this.baseUrl}/responses`, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify({ ...this.prepare(req), stream: false }),
+    return this.post(
+      "/responses",
+      {
+        headers: this.headers(),
+        body: JSON.stringify({ ...this.prepare(req), stream: false }),
+      },
       signal,
-    });
-    if (!res.ok) {
-      const body = await res.text();
-      throw new BackendError(res.status, body);
-    }
-    return (await res.json()) as ResponseObject;
+      async (res) => (await res.json()) as ResponseObject,
+    );
   }
 
   async *respondStream(
     req: CreateResponseRequest,
     signal?: AbortSignal,
   ): AsyncGenerator<StreamEvent> {
-    const res = await this.fetch(`${this.baseUrl}/responses`, {
-      method: "POST",
-      headers: this.headers({ accept: "text/event-stream" }),
-      body: JSON.stringify({ ...this.prepare(req), stream: true }),
+    yield* await this.post(
+      "/responses",
+      {
+        headers: this.headers({ accept: "text/event-stream" }),
+        body: JSON.stringify({ ...this.prepare(req), stream: true }),
+      },
       signal,
-    });
-    if (!res.ok || !res.body) {
-      const body = await res.text().catch(() => "(no body)");
-      throw new BackendError(res.status, body);
-    }
-    for await (const ev of parseSSE<StreamEvent>(res.body)) {
-      yield ev;
-    }
+      async (res) => {
+        if (!res.body) throw new BackendError(res.status, "(no body)");
+        return parseSSE<StreamEvent>(res.body);
+      },
+    );
   }
 
   async embeddings(
     req: EmbeddingsRequest,
     signal?: AbortSignal,
   ): Promise<EmbeddingsResponse> {
-    const res = await this.fetch(`${this.baseUrl}/embeddings`, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify(this.prepare(req)),
+    return this.post(
+      "/embeddings",
+      { headers: this.headers(), body: JSON.stringify(this.prepare(req)) },
       signal,
-    });
-    if (!res.ok) {
-      const body = await res.text();
-      throw new BackendError(res.status, body);
-    }
-    return (await res.json()) as EmbeddingsResponse;
+      readAnswer<EmbeddingsResponse>,
+    );
   }
 
   /**
@@ -241,20 +255,16 @@ export class OpenAICompatAdapter implements BackendAdapter {
     if (req.response_format) {
       form.append("response_format", req.response_format);
     }
-    const res = await this.fetch(`${this.baseUrl}/audio/transcriptions`, {
-      method: "POST",
-      headers: this.multipartHeaders(),
-      body: form,
+    return this.post(
+      "/audio/transcriptions",
+      { headers: this.multipartHeaders(), body: form },
       signal,
-    });
-    if (!res.ok) {
-      const body = await res.text();
-      throw new BackendError(res.status, body);
-    }
-    return normalizeTranscription(
-      await res.json(),
-      req.model,
-      res.headers.get("x-request-id"),
+      async (res) =>
+        normalizeTranscription(
+          await readAnswer(res),
+          req.model,
+          res.headers.get("x-request-id"),
+        ),
     );
   }
 }
@@ -297,16 +307,4 @@ function excerpt(data: string): string {
   return data.length <= LIMIT
     ? data
     : `${data.slice(0, LIMIT)}… (${data.length} chars)`;
-}
-
-export class BackendError extends Error {
-  constructor(
-    public status: number,
-    public body: string,
-  ) {
-    // A gateway's HTML error page is reduced to its title; the raw text
-    // stays on `body`.
-    super(`Backend error ${status}: ${describeErrorBody(body, 500)}`);
-    this.name = "BackendError";
-  }
 }

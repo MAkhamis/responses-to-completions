@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { translateUsage } from "./response.js";
+import { completionToOutputItems, translateUsage } from "./response.js";
 
 describe("translateUsage cost passthrough", () => {
   it("carries cost when the backend reports it", () => {
@@ -121,5 +121,38 @@ describe("translateUsage token details", () => {
       reasoning_tokens: 0,
       audio_tokens: 3,
     });
+  });
+});
+
+describe("completionToOutputItems tool arguments", () => {
+  it("keeps arguments a server sent as an object", () => {
+    const { items } = completionToOutputItems({
+      id: "chatcmpl-1",
+      object: "chat.completion",
+      created: 1,
+      model: "test-model",
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: "assistant",
+            content: null,
+            tool_calls: [
+              {
+                id: "call_1",
+                type: "function",
+                function: {
+                  name: "lookup",
+                  arguments: { q: 1 } as unknown as string,
+                },
+              },
+            ],
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+    });
+
+    expect(items).toMatchObject([{ arguments: '{"q":1}' }]);
   });
 });

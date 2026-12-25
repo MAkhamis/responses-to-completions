@@ -24,6 +24,7 @@ import type {
   WebSearchToolDef,
 } from "../types/responses.js";
 import type { ConversationItem } from "../store/store.js";
+import { replayableToolArguments } from "./tool-arguments.js";
 
 /**
  * Flattens Responses-API items (history from store + new input) into a
@@ -47,6 +48,10 @@ import type { ConversationItem } from "../store/store.js";
  * An mcp_call belongs in the history as much as a function_call does. A turn
  * that can't see which tools the earlier ones called has only their closing
  * text to go by, and imitates that text instead of calling the tool.
+ *
+ * A call nobody answered is given an answer that says so. Several hosts
+ * refuse a history with an open call in it, which would leave a conversation
+ * that holds one unusable from then on.
  */
 export function itemsToMessages(
   history: ConversationItem[],
@@ -68,7 +73,28 @@ export function itemsToMessages(
   for (const item of all) {
     pendingEncrypted = pushItem(msgs, item, pendingEncrypted, model);
   }
-  return msgs;
+  return answerOpenCalls(msgs);
+}
+
+/** Follows every tool call that has no result with one that says so. */
+function answerOpenCalls(msgs: ChatMessage[]): ChatMessage[] {
+  const answered = new Set(
+    msgs.map((msg) => (msg.role === "tool" ? msg.tool_call_id : undefined)),
+  );
+  return msgs.flatMap((msg) => {
+    const open =
+      msg.role === "assistant"
+        ? (msg.tool_calls ?? []).filter((call) => !answered.has(call.id))
+        : [];
+    return [
+      msg,
+      ...open.map((call): ChatMessage => ({
+        role: "tool",
+        tool_call_id: call.id,
+        content: "This call was never answered, so it has no result.",
+      })),
+    ];
+  });
 }
 
 /**
@@ -184,7 +210,10 @@ function pushToolCall(
   const toolCall: ChatToolCall = {
     id,
     type: "function",
-    function: { name: call.name, arguments: call.arguments ?? "" },
+    function: {
+      name: call.name,
+      arguments: replayableToolArguments(call.arguments),
+    },
   };
   let tail = msgs[msgs.length - 1];
   if (tail?.role !== "assistant") {

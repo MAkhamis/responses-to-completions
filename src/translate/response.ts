@@ -94,12 +94,14 @@ export function completionToOutputItems(
   // Tool calls → function_call items
   if (msg.tool_calls?.length) {
     for (const tc of msg.tool_calls) {
+      // A string by the spec; a few servers send the object itself.
+      const args: unknown = tc.function.arguments ?? "";
       const fc: FunctionCallItem = {
         type: "function_call",
         id: genFcId(),
         call_id: tc.id,
         name: tc.function.name,
-        arguments: tc.function.arguments ?? "",
+        arguments: typeof args === "string" ? args : JSON.stringify(args),
         status: "completed",
       };
       items.push(fc);
