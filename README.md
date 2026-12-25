@@ -242,6 +242,43 @@ new OpenRouterAdapter({
 });
 ```
 
+### Failures and cut-off answers
+
+A request that fails transiently — a dropped connection, 408/409/429 or any
+5xx — is sent again, up to `maxRetries` times (default 2, so three attempts,
+like OpenAI's own SDK; `0` disables it). The wait follows the server's
+`retry-after` hint when it gives one, otherwise 0.5 s doubling to 8 s, and
+aborting the request's signal ends it at once.
+
+```ts
+new ResponsesClient({
+  source: "openRouter",
+  config: { apiKey: process.env.OPENROUTER_API_KEY!, maxRetries: 4 },
+});
+```
+
+A provider can also fail after answering `200`: OpenRouter commits the status
+as soon as a host accepts the request, and reports what goes wrong after that
+in the body. Such a failure is retried on the same terms while nothing of the
+answer has reached you. Once part of a stream has been handed over, the
+request is never repeated.
+
+A failure that outlasts the retries is a `BackendError`, with the status on
+`status` and the raw answer on `body`. `responses.create` rejects with an
+error that has it as `cause` and the failed response as `response`; a stream
+ends with `response.failed`. The failed response carries the `usage` of the
+round-trips that did finish, and nothing is appended to the conversation.
+
+An answer that ends early without an error comes back `incomplete`, with
+everything that arrived, and `incomplete_details.reason` says why:
+
+| Reason | The turn ended because |
+| --- | --- |
+| `max_output_tokens` | the model reached its output limit |
+| `content_filter` | the provider withheld the rest |
+| `max_tool_calls` | it used up its [`maxIterations`](#maxiterations) |
+| `interrupted` | the stream stopped without a `finish_reason` |
+
 ### Custom backends
 
 Implement the `BackendAdapter` interface (`complete` + `stream`) and return it
@@ -255,6 +292,9 @@ class MyClient extends ResponsesClient {
 }
 const client = new MyClient({ source: "ollama", config: {} });
 ```
+
+An adapter reports a failure by throwing, and does its own retrying. Its
+stream has to end with a `finish_reason`; one that does not counts as cut off.
 
 `createBackend()` and `createStore()` are called from the base constructor, so
 a subclass's own field initializers have not run yet when they execute —
@@ -293,8 +333,9 @@ The types follow the values:
   `config` without a `source` is rejected, since there would be nothing to
   configure. OpenRouter's routing keys (`provider`, `usageAccounting`,
   `appTitle`, `siteUrl`) are accepted on `openRouter` and rejected on the
-  others; `ollama` gets `host` and `api`. Most sources take `apiKey`,
-  `baseUrl`, `headers`, `fetch`, `forceModel`, `endpoint` and
+  others; `ollama` gets `host` and `api`. Every source takes `headers`,
+  `fetch`, `forceModel` and [`maxRetries`](#failures-and-cut-off-answers),
+  and most take `apiKey`, `baseUrl`, `endpoint` and
   `maxTokensParam`, with two exceptions the types enforce: `openRouter` has
   no `maxTokensParam` (its adapter always sends `max_tokens`), and ollama's
   `api: "native"` mode drops `apiKey`/`baseUrl`/`endpoint`/`maxTokensParam`.
@@ -827,7 +868,7 @@ await client.responses.create({
 The response surface includes:
 
 - `mcp_list_tools` items — the tools discovered on each server.
-- `mcp_call` items — each executed tool call with its output.
+- `mcp_call` items — each executed tool call with its output or `error`.
 - `mcp_approval_request` items — when `require_approval` demands one.
 
 To approve a paused call, send a follow-up `responses.create` with an
@@ -840,6 +881,19 @@ Supports the full OpenAI shape:
 - `"never"` — execute all tools immediately.
 - `"always"` — emit an `mcp_approval_request` for every call.
 - `{ always: { tool_names: [...] }, never: { tool_names: [...] } }` — per-tool.
+
+### Calls that cannot run
+
+Models sometimes call a tool that does not exist, or are cut off halfway
+through a call's arguments. Nothing runs in either case: the call is answered
+with what is wrong, and the model corrects itself within the same turn. It
+shows up as an `mcp_call` item with an `error`. A model that is cut off inside
+a call three times in a row ends the turn as `incomplete`.
+
+Only functions you declare yourself (`type: "function"`) come back to you as
+`function_call` items. When a conversation moves on without the output of
+one, the model is told that the call has no result — many providers refuse a
+history with an unanswered call.
 
 ### Not yet supported
 
@@ -975,8 +1029,9 @@ Without `--store-local`, conversation/persistence tests are skipped.
 - **Items are the source of truth.** Conversations are persisted as an
   ordered array of typed items. Each request rehydrates items →
   chat-completions messages, runs the loop, appends new items.
-- **Agent loop owns MCP execution.** Non-MCP function tools are passed
-  through to the client (`function_call` items), same as OpenAI.
+- **Agent loop owns MCP execution.** Function tools you declare are passed
+  through to the client (`function_call` items), same as OpenAI. The loop
+  answers every other call itself.
 - **Streaming is synthesized.** Each `chat.completion.chunk` is mapped
   into the correct Responses-API event sequence; multi-turn tool loops
   serialize per iteration (stream deltas → execute tools → stream next).

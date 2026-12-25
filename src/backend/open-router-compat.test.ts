@@ -46,7 +46,10 @@ describe("OpenRouterAdapter usage accounting", () => {
       apiKey: "or-key",
       fetch: (async (_url: unknown, init?: RequestInit) => {
         bodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
-        return new Response("data: [DONE]\n\n", { status: 200 });
+        return new Response(
+          `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+          { status: 200 },
+        );
       }) as typeof fetch,
     });
 

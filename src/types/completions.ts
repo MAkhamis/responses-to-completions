@@ -157,6 +157,17 @@ export interface ChatCompletionRequest {
   usage?: { include?: boolean };
 }
 
+/**
+ * A failure reported inside a `200` answer: OpenRouter commits the status as
+ * soon as a host accepts the request, so what goes wrong later is in the body.
+ */
+export interface ChatCompletionError {
+  /** The HTTP status that fits the failure. */
+  code?: number | string;
+  message?: string;
+  metadata?: Record<string, unknown>;
+}
+
 export interface ChatCompletionChoice {
   index: number;
   message: AssistantMessage;

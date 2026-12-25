@@ -605,12 +605,16 @@ export class ResponsesClient<HasStore extends boolean = boolean> {
     }
 
     let result: AgentRunResult;
+    let used: Usage | null = null;
     try {
       result = await agent.run({
         request: req,
         history,
         upstreamConversationId,
         signal: req.signal,
+        onUsage: (usage) => {
+          used = usage;
+        },
       });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -618,11 +622,14 @@ export class ResponsesClient<HasStore extends boolean = boolean> {
         ...initialResp,
         status: "failed",
         error: { code: "internal_error", message },
+        usage: used,
       };
       if (req.store !== false && store) {
         await store.saveResponse(failedResp).catch(() => {});
       }
-      const e = new Error(message) as Error & { response?: ResponseObject };
+      const e = new Error(message, { cause: err }) as Error & {
+        response?: ResponseObject;
+      };
       e.response = failedResp;
       throw e;
     }
@@ -823,6 +830,7 @@ export class StreamResponse implements AsyncIterable<StreamEvent> {
     let delivered = false;
     let responseId = initialResponse.id;
     let announced = false;
+    let usage: Usage | null = null;
     // `store` is forwarded to a native `/responses` provider, so with
     // `store: false` the provider discards the turn — adopting the id it
     // issued would hand back an id that resolves nowhere.
@@ -853,7 +861,6 @@ export class StreamResponse implements AsyncIterable<StreamEvent> {
 
     try {
       let items: OutputItem[] = [];
-      let usage: Usage | null = null;
       let servedTier: string | null = null;
       let status: ResponseStatus | undefined;
       let incompleteDetails: { reason: string } | null = null;
@@ -865,6 +872,9 @@ export class StreamResponse implements AsyncIterable<StreamEvent> {
         signal,
         onUpstreamResponseId: (id) => {
           if (!announced && adoptUpstreamId) responseId = id;
+        },
+        onUsage: (sofar) => {
+          usage = sofar;
         },
       });
       while (true) {
@@ -926,6 +936,7 @@ export class StreamResponse implements AsyncIterable<StreamEvent> {
         ...snapshot(),
         status: "failed",
         error: { code: "internal_error", message },
+        usage,
       };
       if (persist && store) {
         await store.saveResponse(failedResp).catch(() => {});

@@ -17,7 +17,14 @@ import type {
 } from "../types/responses.js";
 import type { StreamEvent } from "../translate/stream.js";
 import type { BackendAdapter } from "./adapter.js";
-import { BackendError } from "./openai-compat.js";
+import {
+  BackendError,
+  openChunkStream,
+  readAnswer,
+  request,
+  resolveMaxRetries,
+  type RetryOptions,
+} from "./request.js";
 import { parseSSE } from "./sse.js";
 import {
   audioBase64,
@@ -53,7 +60,7 @@ export interface OpenRouterProviderPreferences {
   quantizations?: Array<"int4" | "int8" | "fp8" | "fp16" | "bf16" | "unknown">;
 }
 
-export interface OpenRouterAdapterOptions {
+export interface OpenRouterAdapterOptions extends RetryOptions {
   apiKey: string;
   /** Defaults to "https://openrouter.ai/api/v1". */
   baseUrl?: string;
@@ -89,11 +96,13 @@ export class OpenRouterAdapter implements BackendAdapter {
   readonly mode: "completions" | "responses";
   private baseUrl: string;
   private fetch: typeof fetch;
+  private maxRetries: number;
 
   constructor(private opts: OpenRouterAdapterOptions) {
     this.baseUrl = (opts.baseUrl ?? OPENROUTER_BASE_URL).replace(/\/+$/, "");
     this.fetch = opts.fetch ?? fetch;
     this.mode = opts.endpoint ?? "completions";
+    this.maxRetries = resolveMaxRetries("OpenRouterAdapter", opts.maxRetries);
   }
 
   private headers(extra?: Record<string, string>) {
@@ -127,27 +136,41 @@ export class OpenRouterAdapter implements BackendAdapter {
       : {};
   }
 
+  private post<T>(
+    path: string,
+    init: RequestInit,
+    signal: AbortSignal | undefined,
+    read: (res: Response) => Promise<T>,
+  ): Promise<T> {
+    return request({
+      fetch: this.fetch,
+      url: `${this.baseUrl}${path}`,
+      init,
+      maxRetries: this.maxRetries,
+      signal,
+      read,
+    });
+  }
+
   // ---- chat-completions endpoint ------------------------------------------
   async complete(
     req: ChatCompletionRequest,
     signal?: AbortSignal,
   ): Promise<ChatCompletionResponse> {
     assertNoFileId(req);
-    const res = await this.fetch(`${this.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify({
-        ...this.prepare(req),
-        ...this.usageBody(req),
-        stream: false,
-      }),
+    return this.post(
+      "/chat/completions",
+      {
+        headers: this.headers(),
+        body: JSON.stringify({
+          ...this.prepare(req),
+          ...this.usageBody(req),
+          stream: false,
+        }),
+      },
       signal,
-    });
-    if (!res.ok) {
-      const body = await res.text();
-      throw new BackendError(res.status, body);
-    }
-    return (await res.json()) as ChatCompletionResponse;
+      readAnswer<ChatCompletionResponse>,
+    );
   }
 
   async *stream(
@@ -155,24 +178,23 @@ export class OpenRouterAdapter implements BackendAdapter {
     signal?: AbortSignal,
   ): AsyncGenerator<ChatCompletionChunk> {
     assertNoFileId(req);
-    const res = await this.fetch(`${this.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: this.headers({ accept: "text/event-stream" }),
-      body: JSON.stringify({
-        ...this.prepare(req),
-        ...this.usageBody(req),
-        stream: true,
-        stream_options: { include_usage: true, ...(req.stream_options ?? {}) },
-      }),
+    yield* await this.post(
+      "/chat/completions",
+      {
+        headers: this.headers({ accept: "text/event-stream" }),
+        body: JSON.stringify({
+          ...this.prepare(req),
+          ...this.usageBody(req),
+          stream: true,
+          stream_options: {
+            include_usage: true,
+            ...(req.stream_options ?? {}),
+          },
+        }),
+      },
       signal,
-    });
-    if (!res.ok || !res.body) {
-      const body = await res.text().catch(() => "(no body)");
-      throw new BackendError(res.status, body);
-    }
-    for await (const ev of parseSSE<ChatCompletionChunk>(res.body)) {
-      yield ev;
-    }
+      openChunkStream,
+    );
   }
 
   // ---- responses endpoint -------------------------------------------------
@@ -180,53 +202,45 @@ export class OpenRouterAdapter implements BackendAdapter {
     req: CreateResponseRequest,
     signal?: AbortSignal,
   ): Promise<ResponseObject> {
-    const res = await this.fetch(`${this.baseUrl}/responses`, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify({ ...this.prepare(req), stream: false }),
+    return this.post(
+      "/responses",
+      {
+        headers: this.headers(),
+        body: JSON.stringify({ ...this.prepare(req), stream: false }),
+      },
       signal,
-    });
-    if (!res.ok) {
-      const body = await res.text();
-      throw new BackendError(res.status, body);
-    }
-    return (await res.json()) as ResponseObject;
+      async (res) => (await res.json()) as ResponseObject,
+    );
   }
 
   async *respondStream(
     req: CreateResponseRequest,
     signal?: AbortSignal,
   ): AsyncGenerator<StreamEvent> {
-    const res = await this.fetch(`${this.baseUrl}/responses`, {
-      method: "POST",
-      headers: this.headers({ accept: "text/event-stream" }),
-      body: JSON.stringify({ ...this.prepare(req), stream: true }),
+    yield* await this.post(
+      "/responses",
+      {
+        headers: this.headers({ accept: "text/event-stream" }),
+        body: JSON.stringify({ ...this.prepare(req), stream: true }),
+      },
       signal,
-    });
-    if (!res.ok || !res.body) {
-      const body = await res.text().catch(() => "(no body)");
-      throw new BackendError(res.status, body);
-    }
-    for await (const ev of parseSSE<StreamEvent>(res.body)) {
-      yield ev;
-    }
+      async (res) => {
+        if (!res.body) throw new BackendError(res.status, "(no body)");
+        return parseSSE<StreamEvent>(res.body);
+      },
+    );
   }
 
   async embeddings(
     req: EmbeddingsRequest,
     signal?: AbortSignal,
   ): Promise<EmbeddingsResponse> {
-    const res = await this.fetch(`${this.baseUrl}/embeddings`, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify(this.prepare(req)),
+    return this.post(
+      "/embeddings",
+      { headers: this.headers(), body: JSON.stringify(this.prepare(req)) },
       signal,
-    });
-    if (!res.ok) {
-      const body = await res.text();
-      throw new BackendError(res.status, body);
-    }
-    return (await res.json()) as EmbeddingsResponse;
+      readAnswer<EmbeddingsResponse>,
+    );
   }
 
   /**
@@ -250,31 +264,26 @@ export class OpenRouterAdapter implements BackendAdapter {
         : req.languages?.length
         ? undefined
         : req.language;
-    const res = await this.fetch(`${this.baseUrl}/audio/transcriptions`, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify({
-        model: req.model,
-        input_audio: { data: await audioBase64(req), format: audio.format },
-        ...(language ? { language } : {}),
-        ...(req.temperature !== undefined
-          ? { temperature: req.temperature }
-          : {}),
-        ...(req.response_format
-          ? { response_format: req.response_format }
-          : {}),
-        ...(req.provider ? { provider: req.provider } : {}),
-      }),
-      signal,
+    const body = JSON.stringify({
+      model: req.model,
+      input_audio: { data: await audioBase64(req), format: audio.format },
+      ...(language ? { language } : {}),
+      ...(req.temperature !== undefined
+        ? { temperature: req.temperature }
+        : {}),
+      ...(req.response_format ? { response_format: req.response_format } : {}),
+      ...(req.provider ? { provider: req.provider } : {}),
     });
-    if (!res.ok) {
-      const body = await res.text();
-      throw new BackendError(res.status, body);
-    }
-    return normalizeTranscription(
-      await res.json(),
-      req.model,
-      res.headers.get("x-generation-id"),
+    return this.post(
+      "/audio/transcriptions",
+      { headers: this.headers(), body },
+      signal,
+      async (res) =>
+        normalizeTranscription(
+          await readAnswer(res),
+          req.model,
+          res.headers.get("x-generation-id"),
+        ),
     );
   }
 }

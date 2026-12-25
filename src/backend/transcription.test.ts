@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { OpenAICompatAdapter, BackendError } from "./openai-compat.js";
+import { OpenAICompatAdapter } from "./openai-compat.js";
+import { BackendError } from "./request.js";
 import { OpenRouterAdapter } from "./open-router-compat.js";
 import {
   describeAudio,

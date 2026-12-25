@@ -470,6 +470,7 @@ describe("client construction", () => {
       source: "ollama",
       config: {
         host: "http://o",
+        maxRetries: 0,
         fetch: (async () => ({
           ok: false,
           status: 500,
@@ -1563,6 +1564,112 @@ describe("request-level maxIterations", () => {
           stream,
         }),
       ).rejects.toThrow("`maxIterations` must be a positive integer");
+    },
+  );
+});
+
+describe("a turn that fails after its first round", () => {
+  const usage = {
+    prompt_tokens: 10,
+    completion_tokens: 5,
+    total_tokens: 15,
+    cost: 0.01,
+  };
+  const call = {
+    id: "call_1",
+    type: "function",
+    function: { name: "nope", arguments: "{}" },
+  };
+
+  /**
+   * The first answer calls a tool nobody offers, which the loop answers by
+   * itself. The request that follows is refused.
+   */
+  const refusingSecondRound = (stream: boolean) => {
+    let requests = 0;
+    const body = (object: string, choice: object) => ({
+      id: "chatcmpl-1",
+      object,
+      created: 1,
+      model: "m",
+      choices: [{ index: 0, finish_reason: "tool_calls", ...choice }],
+      usage,
+    });
+    return (async () => {
+      if (++requests > 1) return new Response("no credit", { status: 402 });
+      if (!stream) {
+        const message = {
+          role: "assistant",
+          content: null,
+          tool_calls: [call],
+        };
+        return Response.json(body("chat.completion", { message }));
+      }
+      const delta = { tool_calls: [{ index: 0, ...call }] };
+      const chunk = body("chat.completion.chunk", { delta });
+      return new Response(`data: ${JSON.stringify(chunk)}\n\n`);
+    }) as unknown as typeof fetch;
+  };
+
+  it.each([true, false])(
+    "reports what the finished round used, and leaves the conversation alone (stream: %s)",
+    async (stream) => {
+      const writes: Array<[method: string, value: unknown]> = [];
+      const store = {
+        getConversation: async () => ({
+          id: "conv_mem",
+          object: "conversation",
+          created_at: 1,
+          metadata: null,
+        }),
+        listItems: async () => ({ items: [], hasMore: false }),
+        appendItems: async (_id: string, items: unknown) => {
+          writes.push(["appendItems", items]);
+        },
+        saveResponse: async (response: unknown) => {
+          writes.push(["saveResponse", response]);
+        },
+      } as unknown as Store;
+      class MemClient extends ResponsesClient {
+        protected override createStore(): Store {
+          return store;
+        }
+      }
+      const client = new MemClient({
+        source: "ollama",
+        config: { host: "http://o", fetch: refusingSecondRound(stream) },
+        store: true,
+        store_client: "S3",
+        store_config: { bucket: "unused" },
+      });
+      const request = { model: "m", input: "hi", conversation: "conv_mem" };
+
+      let failed: any;
+      if (stream) {
+        const events = await client.responses.create({
+          ...request,
+          stream: true,
+        });
+        for await (const ev of events) {
+          if (ev.type === "response.failed") failed = ev.response;
+        }
+        await expect(events.finalResponse()).rejects.toThrow("402");
+      } else {
+        const err: any = await client.responses.create(request).catch((e) => e);
+        failed = err.response;
+        expect(err.cause).toMatchObject({ status: 402, body: "no credit" });
+      }
+
+      expect(failed).toMatchObject({
+        status: "failed",
+        usage: {
+          input_tokens: 10,
+          output_tokens: 5,
+          total_tokens: 15,
+          cost: 0.01,
+        },
+      });
+      expect(writes).toEqual([["saveResponse", failed]]);
     },
   );
 });

@@ -10,9 +10,14 @@ import type {
   EmbeddingsResponse,
 } from "../types/embeddings.js";
 import type { BackendAdapter } from "./adapter.js";
-import { BackendError } from "./openai-compat.js";
+import {
+  BackendError,
+  request,
+  resolveMaxRetries,
+  type RetryOptions,
+} from "./request.js";
 
-export interface OllamaAdapterOptions {
+export interface OllamaAdapterOptions extends RetryOptions {
   /** Host like "http://localhost:11434". No trailing slash needed. */
   host?: string;
   headers?: Record<string, string>;
@@ -38,10 +43,28 @@ export class OllamaAdapter implements BackendAdapter {
   readonly mode = "completions" as const;
   private host: string;
   private fetch: typeof fetch;
+  private maxRetries: number;
 
   constructor(private opts: OllamaAdapterOptions = {}) {
     this.host = (opts.host ?? "http://localhost:11434").replace(/\/+$/, "");
     this.fetch = opts.fetch ?? fetch;
+    this.maxRetries = resolveMaxRetries("OllamaAdapter", opts.maxRetries);
+  }
+
+  private post<T>(
+    path: string,
+    body: object,
+    signal: AbortSignal | undefined,
+    read: (res: Response) => Promise<T>,
+  ): Promise<T> {
+    return request({
+      fetch: this.fetch,
+      url: `${this.host}${path}`,
+      init: { headers: this.headers(), body: JSON.stringify(body) },
+      maxRetries: this.maxRetries,
+      signal,
+      read,
+    });
   }
 
   private headers() {
@@ -127,29 +150,27 @@ export class OllamaAdapter implements BackendAdapter {
     req: ChatCompletionRequest,
     signal?: AbortSignal,
   ): Promise<ChatCompletionResponse> {
-    const res = await this.fetch(`${this.host}/api/chat`, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify(this.toOllamaBody(req, false)),
+    return this.post(
+      "/api/chat",
+      this.toOllamaBody(req, false),
       signal,
-    });
-    if (!res.ok) throw new BackendError(res.status, await res.text());
-    const body = (await res.json()) as OllamaChatResponse;
-    return ollamaToOpenAI(body);
+      async (res) => ollamaToOpenAI((await res.json()) as OllamaChatResponse),
+    );
   }
 
   async *stream(
     req: ChatCompletionRequest,
     signal?: AbortSignal,
   ): AsyncGenerator<ChatCompletionChunk> {
-    const res = await this.fetch(`${this.host}/api/chat`, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify(this.toOllamaBody(req, true)),
+    const events = await this.post(
+      "/api/chat",
+      this.toOllamaBody(req, true),
       signal,
-    });
-    if (!res.ok || !res.body)
-      throw new BackendError(res.status, res.body ? await res.text() : "");
+      async (res) => {
+        if (!res.body) throw new BackendError(res.status, "(no body)");
+        return parseNdjson<OllamaChatResponse>(res.body);
+      },
+    );
 
     const id = `chatcmpl-ollama-${Date.now().toString(36)}`;
     const created = Math.floor(Date.now() / 1000);
@@ -157,7 +178,7 @@ export class OllamaAdapter implements BackendAdapter {
     let sentRole = false;
     let toolCallEmitted = false;
 
-    for await (const ev of parseNdjson<OllamaChatResponse>(res.body)) {
+    for await (const ev of events) {
       const choices: ChatCompletionChunkChoice[] = [];
       const delta: ChatCompletionChunkChoice["delta"] = {};
 
@@ -223,14 +244,12 @@ export class OllamaAdapter implements BackendAdapter {
         "OllamaAdapter.embeddings: `input` must be a string or string[]; token-array inputs are not supported by Ollama.",
       );
     }
-    const res = await this.fetch(`${this.host}/api/embed`, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify({ model, input }),
+    const body = await this.post(
+      "/api/embed",
+      { model, input },
       signal,
-    });
-    if (!res.ok) throw new BackendError(res.status, await res.text());
-    const body = (await res.json()) as OllamaEmbedResponse;
+      async (res) => (await res.json()) as OllamaEmbedResponse,
+    );
     const vectors = body.embeddings ?? [];
     return {
       object: "list",

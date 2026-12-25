@@ -179,6 +179,7 @@ export function createBackendForSource(
       ...(config.headers ? { headers: config.headers } : {}),
       ...(config.fetch ? { fetch: config.fetch } : {}),
       ...(config.forceModel ? { forceModel: config.forceModel } : {}),
+      maxRetries: config.maxRetries,
     });
   }
 
@@ -206,6 +207,7 @@ export function createBackendForSource(
         : {}),
       ...(config.appTitle ? { appTitle: config.appTitle } : {}),
       ...(config.siteUrl ? { siteUrl: config.siteUrl } : {}),
+      maxRetries: config.maxRetries,
     });
   }
 
@@ -220,6 +222,7 @@ export function createBackendForSource(
     ...(config.headers ? { headers: config.headers } : {}),
     ...(config.fetch ? { fetch: config.fetch } : {}),
     ...(config.forceModel ? { forceModel: config.forceModel } : {}),
+    maxRetries: config.maxRetries,
   });
 }
 
